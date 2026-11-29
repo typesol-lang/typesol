@@ -13,7 +13,9 @@ import { type Deployed, compileErrors, deployFile, fundedSigner, send } from "..
 
 const FRAMES = fileURLToPath(new URL("../fixtures/frames.ts", import.meta.url));
 
-const program = (body: string, sbpf: "v0" | "v1" | "v2" = "v0") => {
+// These programs fail with the build's other layouts turned off (stackAuto: false, as `const STACK_AUTO = false` or
+// `--stack-auto off`); test/language/stack-auto.test.ts builds and runs the ones those layouts make fit.
+const program = (body: string, sbpf: "v0" | "v1" | "v2" = "v0", stackAuto = false) => {
   const dir = mkdtempSync(path.join(os.tmpdir(), "typesol-stack-"));
   const file = path.join(dir, "p.ts");
   writeFileSync(
@@ -24,7 +26,7 @@ export interface Holder { bump: u8; b: Big }
 ${body}
 `,
   );
-  return () => build(file, path.join(dir, "out"), "11111111111111111111111111111112", { sbpf });
+  return () => build(file, path.join(dir, "out"), "11111111111111111111111111111112", { sbpf, stackAuto });
 };
 
 describe("stack frame limit", () => {
@@ -79,7 +81,7 @@ export function f(h: Account<Holder>): u64 {
     const dir = mkdtempSync(path.join(os.tmpdir(), "typesol-stack-"));
     const file = path.join(dir, "frames.ts");
     writeFileSync(file, tooBig);
-    const b = () => build(file, path.join(dir, "out"), "11111111111111111111111111111112");
+    const b = () => build(file, path.join(dir, "out"), "11111111111111111111111111111112", { stackAuto: false });
     expect(b).toThrow(/instruction entry \(with the helpers inlined into it\) needs \d+ bytes of stack; SBPF v0 gives each function 4096/);
     expect(b).toThrow(/biggest locals: 1284 bytes: `(logData|second)`/);
     expect(b).toThrow(/locals of the helpers inlined into it, among `ids` \(finish\(\)\), `more` \(finish\(\)\)/);
@@ -142,7 +144,12 @@ const file = (name: string, text: string) => {
   const dir = mkdtempSync(path.join(os.tmpdir(), "typesol-stack-"));
   const f = path.join(dir, `${name}.ts`);
   writeFileSync(f, text);
-  return { f, build: (sbpf: "v0" | "v1" | "v2") => build(f, path.join(dir, `out-${sbpf}`), "11111111111111111111111111111112", { sbpf }) };
+  let n = 0;
+  return {
+    f,
+    build: (sbpf: "v0" | "v1" | "v2", stackAuto = false) =>
+      build(f, path.join(dir, `out-${sbpf}-${n++}`), "11111111111111111111111111111112", { sbpf, stackAuto }),
+  };
 };
 const HEAD = `import { type FixedVec, type u8, fixedVec, instructionData, setReturnData, u64 } from "typesol";\n`;
 const range = (n: number) => Array.from({ length: n }, (_, i) => i + 1);
@@ -222,6 +229,12 @@ export function entry(): void {
     expect((await runSo(so, [7, 1, 0, 0, 0, 0, 0, 0, 0])).readBigUInt64LE(0)).toBe(0x32n);
   });
 
+  it("lays it out to fit on v0 when allowed to, and it then computes the right result", async () => {
+    const r = overwrite.build("v0", true);
+    expect(r.stack!.actions.length).toBeGreaterThan(0);
+    expect((await runSo(r.soPath, [7, 1, 0, 0, 0, 0, 0, 0, 0])).readBigUInt64LE(0)).toBe(0x32n);
+  });
+
   it("turns both backend messages into errors, and ignores other output", () => {
     const call =
       "Error: A function call in method ix_entry overwrites values in the frame. Please, decrease stack usage or remove parameters from the call. The function call may cause undefined behavior during execution.\n";
@@ -243,6 +256,15 @@ describe("SBPF v1 and v2 stack limits", () => {
         new RegExp(`instruction entry \\(with the helpers inlined into it\\) needs \\d+ bytes of stack; SBPF ${sbpf} allows one function at most 32767`),
       );
     expect(() => file("lists20", listsProgram(20)).build("v1")).toThrow(/needs \d+ bytes of stack; SBPF v1 allows one function at most 32767/);
+  });
+
+  it("keeps some of the lists on the heap to fit when allowed to, and returns the same", async () => {
+    const p = file("lists18", listsProgram(18));
+    for (const sbpf of ["v1", "v2"] as const) {
+      const r = p.build(sbpf, true);
+      expect(r.stack!.actions.filter((a) => a.action === "heap").length).toBeGreaterThan(0);
+      expect((await runSo(r.soPath, [7])).readBigUInt64LE(0)).toBe(18n * 9n);
+    }
   });
 
   it("builds and runs a frame just under it", async () => {

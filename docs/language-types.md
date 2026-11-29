@@ -301,7 +301,10 @@ export function step(player: Mut<Player>, dx: u64): void {
 ```
 
 - An `interface` with fixed-size fields is a struct; exported ones are in the IDL. Fields are stored in declaration
-  order, back to back, with no padding.
+  order, back to back, with no padding. An object type alias is the same struct: `export type Point = { x: u64; y: u64 }`
+  works wherever `export interface Point { … }` does (account data, arguments, results, events, helper parameters,
+  fields of other structs). An object type with `kind: "Name"` is a [data enum](#data-enums) of one variant instead.
+  Account groups are interfaces only.
 - A struct literal names every field (`{ x, y: 2n }`); a missing or unknown field is an error. An object literal needs
   a known struct type: a typed local (`const p: Point = { … }`), a field, a helper parameter, `emit<T>(…)`.
 - `a.home = b.home` copies the whole struct, as Rust and Anchor do; how `const` binds one is in [copies and
@@ -319,6 +322,66 @@ export function step(player: Mut<Player>, dx: u64): void {
   the fields you need: `a.x === b.x && a.y === b.y`. The same holds for data enums, lists and Options of a struct
   ([conditions](language-statements.md#conditions)).
 - A struct cannot contain itself.
+- Generic structs (`interface Pair<T>`, `type Pair<T> = { … }`) and intersection types (`type B = A & { … }`) are
+  refused; write the struct out, or extend it ([below](#structs-that-extend-others)).
+
+### Structs that extend others
+
+```ts
+import { type Mut, type Pubkey, type u32, type u64, type u8 } from "typesol";
+
+export interface Base {
+  id: u32;
+  owner: Pubkey;
+}
+
+export type Tagged = { tag: u8 };
+
+// Fields, in this order: id, owner (Base's), tag (Tagged's), then qty.
+export interface Item extends Base, Tagged {
+  qty: u64;
+}
+
+export interface Shelf {
+  base: Base;
+  item: Item;
+}
+
+export function stock(shelf: Mut<Shelf>, qty: u64): void {
+  shelf.item = { ...shelf.base, tag: 1n, qty }; // a parent's fields, then the child's own
+  shelf.base = { ...shelf.item }; // a child's copy of the parent's fields
+}
+```
+
+- `interface B extends A, C { … }` (with `A` and `C` structs of the program, interfaces or object types) has A's fields,
+  then C's, then its own, in that order: that is its layout in account data, arguments and events, and its order in
+  the IDL. In the fixed layout growable `Vec`s still go last ([fixed layout](#structs)); a `BigVec` must stay the last
+  field, so a struct cannot extend one that ends in a `BigVec` and add fields.
+- A field in two parents is one field when it has the same type in both (`C.a and A.a have different types; B cannot
+  extend both` otherwise). A struct cannot declare an inherited field again, extend a generic type, a data enum or an
+  account group, or extend the same struct twice. Doc tags (`@layout`, `@discriminator`) are each struct's own.
+- A `B` is not passed or assigned where an `A` is expected (`a Child is not used as its parent Base (TypeSOL copies
+  structs where JavaScript shares the object): …`): JavaScript would pass the object itself, extra fields and all,
+  which TypeSOL, copying structs, could not reproduce. Write the parent's copy as a spread, `{ ...child }`, or field by
+  field.
+
+### Spreads in struct literals
+
+- `{ ...p, x: 1n }` and `{ x: 1n, ...p }` build a struct from p's fields and the entries given: entries run left to
+  right, each once, and a later one overwrites an earlier one, as in JavaScript. `...p` reads p's fields at its place,
+  so an entry after it that changes p (a helper writing the account) does not change what was copied, and an entry
+  before it does.
+- p is a struct place (a local, a field, a list element, a helper's struct parameter) or a struct account; of the
+  literal's type, of a struct the literal's type extends (its fields are copied, the rest are given), or of one that
+  extends it (the literal's fields are copied from it).
+- A spread copies as assignment does ([copies and references](language-statements.md#copies-and-references)). For
+  scalars, strings and Options of scalars that is JavaScript's result. A field holding a struct, list or data enum
+  would be shared by JavaScript between p and the new value, so it must be given after the spread:
+  `{ ...p, pos: { ...p.pos } }` is a copy in JavaScript too, while `{ ...p }` alone is refused (`...p would copy pos,
+  a Point: JavaScript shares that object between the two values, TypeSOL copies it; give pos after the spread …`).
+- `acct.p = { ...acct.p, x: 1n }` reads the old fields: the new value is built before it is stored.
+- Spreads are for struct literals of a known struct type. In `emit<T>(…)`, a data enum literal, a list literal or a
+  built-in's object argument they are refused.
 
 ### File-local structs
 
@@ -598,6 +661,8 @@ Locals live on the stack. These live on the heap (32 KiB by default;
 - strings built at run time (5110 when the heap is full);
 - a `@layout borsh` struct's `Vec` fields while the instruction runs;
 - the CPI scratch lists of a program that declares `MAX_ACCOUNTS`;
+- a list or struct local of an instruction that the build moved there because the program did not fit the stack
+  ([Memory](language-basics.md#memory-stack-and-heap)), as it moves a helper's struct result the instruction holds;
 - a list or struct local marked `/** @heap */`:
 
 ```ts
@@ -613,6 +678,9 @@ export function collect(n: u8): void {
 
 `/** @heap */` on an instruction's list or struct local keeps it on the heap instead of the stack: one allocation per
 declaration, reused when a loop declares it again, up to the heap's size, for about 18 CU. Not in helpers, which may
-run many times while the heap is never freed.
+run many times while the heap is never freed. A local the build moves to the heap to fit the stack is handled the same
+way (one allocation per declaration, reused by a loop; for a helper's struct result, one per call site), and only while
+the instruction's `@heap` and moved locals together fit in the heap; the note gives its bytes. `/** @stack */` on a
+list or struct local (or on `const r = helper(…)` returning a struct) keeps it off the heap; a local is not both.
 
 **Next:** [Statements and functions](language-statements.md): which TypeScript is TypeSOL.

@@ -1175,6 +1175,14 @@ export abstract class CallEmitter extends ExpressionEmitter {
       return `unsupported call: ${text}(Date.now() …); use now() from "typesol", the cluster's clock in Unix seconds (an i64)`;
     const hint = Object.hasOwn(hints, text) ? hints[text] : undefined;
     if (hint) return `unsupported call: ${text}; use ${hint}`;
+    let bare = callee;
+    while (ts.isParenthesizedExpression(bare)) bare = bare.expression;
+    if (ts.isArrowFunction(bare) || ts.isFunctionExpression(bare))
+      return "a function called where it is written is not supported: bind it first (const f = (…) => …) and call f(…)";
+    if (ts.isIdentifier(callee) && this.model.instructions.some((ix) => ix.node.name?.text === callee.text))
+      return `${callee.text} is an instruction: one instruction cannot call another; move the shared code into a helper (a function that is not exported) and call it from both`;
+    if (ts.isPropertyAccessExpression(callee) && ["call", "apply", "bind"].includes(callee.name.text) && !this.accountAt(callee.expression))
+      return `${text}(…) is not supported: functions take what they use as parameters (there is no this); call ${callee.expression.getText()}(…) with them`;
     if (ts.isPropertyAccessExpression(callee) && this.accountAt(callee.expression))
       return `unsupported call: the account ${callee.expression.getText()} has no method ${callee.name.text}`;
     return `unsupported call: ${text.length > 60 ? `${text.slice(0, 57)}…` : text}`;
@@ -2600,6 +2608,18 @@ export abstract class CallEmitter extends ExpressionEmitter {
     }
     const t = this.tmp();
     if (h.returns.kind === "struct") {
+      const S = this.model.structs.get(h.returns.name);
+      // To fit the stack, an instruction's result may live on the heap instead, one allocation per call site taken
+      // when first reached (as a /** @heap */ local's), so a call in a loop reuses it as it reuses the stack slot.
+      const decl = node.parent && ts.isParenthesizedExpression(node.parent) ? node.parent.parent : node.parent;
+      const stackTag = !!decl && ts.isVariableDeclaration(decl) && this.stackTagged(decl);
+      if (S?.size !== undefined && this.autoHeap(node, { name: `the result of ${h.display}()`, c: t, bytes: S.size, stack: stackTag })) {
+        const sname = h.returns.name;
+        this.hoistLazy(t, (n) => `TSS_${sname} *${n}`);
+        this.line(`if (${t} == NULL) TS_TRY(ts_alloc(sizeof(TSS_${h.returns.name}), (uint8_t **)&${t}));`);
+        this.line(`TS_TRY(fn_${h.name}(${[...args, t].join(", ")}));`);
+        return { c: t, type: { kind: "structRef", struct: h.returns.name, writable: true } };
+      }
       // The result lives in a local the caller owns: a reference to it reads and copies like any struct. Declared at
       // the top of the function, so a reference taken inside a block (a ternary's branch) stays valid after it.
       this.hoisted.push(`  TSS_${h.returns.name} ${t};`);
@@ -2680,7 +2700,7 @@ export abstract class CallEmitter extends ExpressionEmitter {
         let r = this.ref(n);
         // A narrowed Option<Struct> / Option<FixedArray> place (`c.opt !== null` before it): its value.
         if (r && r.type.kind === "option" && sameType(r.type.inner as FieldType, want)) r = this.someValue(r);
-        if (!r || !sameType(r.type, want)) this.fail(n, `expected a ${typeName(want)}`);
+        if (!r || !sameType(r.type, want)) this.fail(n, `expected a ${typeName(want)}${this.parentNote(r?.type, want, n)}`);
         return this.snapshotPlace(r.lv, want, h, n);
       }
       case "dataEnumArg": {

@@ -138,7 +138,11 @@ Useful today, but may still change before 1.0 (each change listed in the CHANGEL
 - Constant expressions (0.43.0): top-level integer constants folded from literals and earlier constants, a typed
   one computed in its type.
 - Comma-separated `for` updates and initializers (0.43.0).
-- Stack room (0.43.0): `/** @noinline */` helpers and `/** @heap */` locals.
+- Stack room (0.43.0): `/** @noinline */` helpers and `/** @heap */` locals. A program that does not fit the stack is
+  laid out by the build (statements in blocks of their own, helpers kept out of line, an instruction's locals on the
+  heap), with `STACK_AUTO`, `--stack-auto`, `/** @inline */` and `/** @stack */` to turn it off (unreleased). Which
+  steps it takes, and so the bytes of a program that did not fit as written, may change between releases; a program
+  that fits is never laid out.
 - Local `FixedVec` / `FixedArray` lists of structs, `FixedVec.pushAll`, the instruction data as a list (`slice`,
   `InstructionBytes` helper parameters), `invokeInstruction` in helpers (0.42.0); local FixedVecs given for read-only
   `FixedVec<T, N>` / `Vec<T>` helper parameters (0.43.0).

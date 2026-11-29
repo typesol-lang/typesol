@@ -191,7 +191,7 @@ token account. A client that matches on this code needs to accept either.
 ## Cost
 
 Mean compute units per instruction in LiteSVM (21 make_offer, 10 take_offer and 10 refund_offer calls), and the
-program size, from typesol-lang/benchmarks (`results.json`, `official`: measured with TypeSOL 0.48.0 and Anchor 1.0.2
+program size, from typesol-lang/benchmarks (`results.json`, `official`: measured with TypeSOL 0.48.0 and anchor-lang 1.2.1
 on 2026-11-14). Lower is better.
 
 | | TypeSOL | Anchor | Native Rust | Pinocchio |

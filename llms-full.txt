@@ -683,6 +683,27 @@ holds at most 2 KiB, and a frame that overflows is a compile error that names it
 time and a few other values live on the heap ([heap values](language-types.md#heap-values)), which is never freed
 during an instruction.
 
+A program that does not fit the stack as written is laid out another way by the build before it gives up. It does
+nothing to a program that fits, which builds to the same bytes as before. In order, measuring with clang after each
+step, until the program fits:
+
+1. each statement of the function that does not fit, and of the helpers inlined into it, gets a C block of its own, so
+   clang can give the temporaries of different statements one slot (a struct literal's, a helper result's); nothing
+   else changes;
+2. helpers inlined into it are kept out of line, as if each were [`@noinline`](language-statements.md#inline-and-noinline),
+   largest frame first (about 10 compute units per call), except a helper that takes a function or is marked
+   `/** @inline */`; nothing else changes;
+3. in an instruction, its largest list and struct locals and the struct results of helpers it holds are kept on the
+   heap, as if each were [`@heap`](language-types.md#heap-values) (about 17 compute units each, and their bytes of
+   heap), as long as the instruction's heap locals together fit in the heap; never a local marked `/** @stack */`.
+
+Each step is printed as a note (`note: instruction f did not fit the stack (4864 bytes; SBPF v0 allows 4096); now 64
+bytes`, `note: helper settle() kept out of line, for instruction trade …`) and recorded in `<name>.build.json` as
+`stack.actions` ([cli.md](cli.md)). The steps depend only on the sources and clang's measurements, so a
+rebuild (`typesol verify`, `--docker`) takes the same ones and gives the same bytes. When none of them is enough, the
+build fails with the error it would have given, and a line saying what it tried. `const STACK_AUTO = false` in the
+program (or `typesol build --stack-auto off` for one build) turns this off: the program then fails to build instead.
+
 `const HEAP_SIZE_KIB = 64n` (32 to 256) lets the program use a bigger heap; the client must then add a ComputeBudget
 `requestHeapFrame` instruction with that size to the transaction.
 
@@ -1020,7 +1041,10 @@ export function step(player: Mut<Player>, dx: u64): void {
 ```
 
 - An `interface` with fixed-size fields is a struct; exported ones are in the IDL. Fields are stored in declaration
-  order, back to back, with no padding.
+  order, back to back, with no padding. An object type alias is the same struct: `export type Point = { x: u64; y: u64 }`
+  works wherever `export interface Point { … }` does (account data, arguments, results, events, helper parameters,
+  fields of other structs). An object type with `kind: "Name"` is a [data enum](#data-enums) of one variant instead.
+  Account groups are interfaces only.
 - A struct literal names every field (`{ x, y: 2n }`); a missing or unknown field is an error. An object literal needs
   a known struct type: a typed local (`const p: Point = { … }`), a field, a helper parameter, `emit<T>(…)`.
 - `a.home = b.home` copies the whole struct, as Rust and Anchor do; how `const` binds one is in [copies and
@@ -1038,6 +1062,66 @@ export function step(player: Mut<Player>, dx: u64): void {
   the fields you need: `a.x === b.x && a.y === b.y`. The same holds for data enums, lists and Options of a struct
   ([conditions](language-statements.md#conditions)).
 - A struct cannot contain itself.
+- Generic structs (`interface Pair<T>`, `type Pair<T> = { … }`) and intersection types (`type B = A & { … }`) are
+  refused; write the struct out, or extend it ([below](#structs-that-extend-others)).
+
+### Structs that extend others
+
+```ts
+import { type Mut, type Pubkey, type u32, type u64, type u8 } from "typesol";
+
+export interface Base {
+  id: u32;
+  owner: Pubkey;
+}
+
+export type Tagged = { tag: u8 };
+
+// Fields, in this order: id, owner (Base's), tag (Tagged's), then qty.
+export interface Item extends Base, Tagged {
+  qty: u64;
+}
+
+export interface Shelf {
+  base: Base;
+  item: Item;
+}
+
+export function stock(shelf: Mut<Shelf>, qty: u64): void {
+  shelf.item = { ...shelf.base, tag: 1n, qty }; // a parent's fields, then the child's own
+  shelf.base = { ...shelf.item }; // a child's copy of the parent's fields
+}
+```
+
+- `interface B extends A, C { … }` (with `A` and `C` structs of the program, interfaces or object types) has A's fields,
+  then C's, then its own, in that order: that is its layout in account data, arguments and events, and its order in
+  the IDL. In the fixed layout growable `Vec`s still go last ([fixed layout](#structs)); a `BigVec` must stay the last
+  field, so a struct cannot extend one that ends in a `BigVec` and add fields.
+- A field in two parents is one field when it has the same type in both (`C.a and A.a have different types; B cannot
+  extend both` otherwise). A struct cannot declare an inherited field again, extend a generic type, a data enum or an
+  account group, or extend the same struct twice. Doc tags (`@layout`, `@discriminator`) are each struct's own.
+- A `B` is not passed or assigned where an `A` is expected (`a Child is not used as its parent Base (TypeSOL copies
+  structs where JavaScript shares the object): …`): JavaScript would pass the object itself, extra fields and all,
+  which TypeSOL, copying structs, could not reproduce. Write the parent's copy as a spread, `{ ...child }`, or field by
+  field.
+
+### Spreads in struct literals
+
+- `{ ...p, x: 1n }` and `{ x: 1n, ...p }` build a struct from p's fields and the entries given: entries run left to
+  right, each once, and a later one overwrites an earlier one, as in JavaScript. `...p` reads p's fields at its place,
+  so an entry after it that changes p (a helper writing the account) does not change what was copied, and an entry
+  before it does.
+- p is a struct place (a local, a field, a list element, a helper's struct parameter) or a struct account; of the
+  literal's type, of a struct the literal's type extends (its fields are copied, the rest are given), or of one that
+  extends it (the literal's fields are copied from it).
+- A spread copies as assignment does ([copies and references](language-statements.md#copies-and-references)). For
+  scalars, strings and Options of scalars that is JavaScript's result. A field holding a struct, list or data enum
+  would be shared by JavaScript between p and the new value, so it must be given after the spread:
+  `{ ...p, pos: { ...p.pos } }` is a copy in JavaScript too, while `{ ...p }` alone is refused (`...p would copy pos,
+  a Point: JavaScript shares that object between the two values, TypeSOL copies it; give pos after the spread …`).
+- `acct.p = { ...acct.p, x: 1n }` reads the old fields: the new value is built before it is stored.
+- Spreads are for struct literals of a known struct type. In `emit<T>(…)`, a data enum literal, a list literal or a
+  built-in's object argument they are refused.
 
 ### File-local structs
 
@@ -1317,6 +1401,8 @@ Locals live on the stack. These live on the heap (32 KiB by default;
 - strings built at run time (5110 when the heap is full);
 - a `@layout borsh` struct's `Vec` fields while the instruction runs;
 - the CPI scratch lists of a program that declares `MAX_ACCOUNTS`;
+- a list or struct local of an instruction that the build moved there because the program did not fit the stack
+  ([Memory](language-basics.md#memory-stack-and-heap)), as it moves a helper's struct result the instruction holds;
 - a list or struct local marked `/** @heap */`:
 
 ```ts
@@ -1332,7 +1418,10 @@ export function collect(n: u8): void {
 
 `/** @heap */` on an instruction's list or struct local keeps it on the heap instead of the stack: one allocation per
 declaration, reused when a loop declares it again, up to the heap's size, for about 18 CU. Not in helpers, which may
-run many times while the heap is never freed.
+run many times while the heap is never freed. A local the build moves to the heap to fit the stack is handled the same
+way (one allocation per declaration, reused by a loop; for a helper's struct result, one per call site), and only while
+the instruction's `@heap` and moved locals together fit in the heap; the note gives its bytes. `/** @stack */` on a
+list or struct local (or on `const r = helper(…)` returning a struct) keeps it off the heap; a local is not both.
 
 **Next:** [Statements and functions](language-statements.md): which TypeScript is TypeSOL.
 
@@ -1350,8 +1439,9 @@ In short, a function body may contain:
 | --- | --- |
 | `const`, `let` | one name each, with an initializer ([declarations](#declarations)) |
 | assignment, `+=` … `>>=`, `++`, `--` | checked arithmetic ([types](language-types.md#integers)) |
+| `\|\|=`, `&&=`, `??=` | [logical assignment](#logical-assignment): booleans, Options |
 | `if` / `else`, `? :`, `&&`, `\|\|`, `!` | conditions are `boolean` |
-| `for`, `for … of`, `while`, `do … while`, `break`, `continue` | [loops](#loops) |
+| `for`, `for … of`, `while`, `do … while`, `break`, `continue` | [loops](#loops), labeled too (`outer: for …`) |
 | `switch` | on integers, enums and a data enum's `kind` |
 | `return` | |
 | calls | helpers, closures, built-ins, account methods |
@@ -1405,7 +1495,39 @@ You can assign to a local, a field of a writable account (`Mut<T>`), a field of 
 read-only; copy the value into a local first`), and so are helper parameters (see [Inout](#inout-parameters)).
 
 Compound assignments (`+=`, `-=`, `*=`, `/=`, `%=`, `**=`, `&=`, `|=`, `^=`, `<<=`, `>>=`) and `++` / `--` are
-checked like the operators they stand for.
+checked like the operators they stand for. All of them are statements: used as a value (`const y = x++`, `f(x += 1n)`)
+they are refused (`x++ is a statement in TypeSOL, not a value: …`).
+
+### Logical assignment
+
+```ts
+import { type Mut, type Option, type u64 } from "typesol";
+
+export interface Prefs {
+  seen: boolean;
+  open: boolean;
+  limit: Option<u64>;
+}
+
+function fallback(): u64 {
+  return 100n;
+}
+
+export function touch(prefs: Mut<Prefs>, now: boolean): void {
+  prefs.seen ||= now; // written only when seen is false
+  prefs.open &&= now; // written only when open is true
+  prefs.limit ??= fallback(); // fallback() runs only when limit is empty
+}
+```
+
+- `x ||= v`, `x &&= v` and `x ??= v` work wherever `x = v` does (a local, a field of a writable account or of a local
+  struct, a list element's field), as JavaScript runs them: the place is found once, its value read, and only when it
+  decides so (false for `||=`, true for `&&=`, empty for `??=`) is `v` evaluated and written. Otherwise `v` does not
+  run and nothing is written.
+- `||=` and `&&=` take booleans. On an integer, JavaScript would test for `0n`, which TypeSOL does not do implicitly:
+  `||= works on booleans; on u64 JavaScript would test for 0n: write if (…) x = …`.
+- `??=` takes an `Option` (of an integer, boolean, `Pubkey`, struct or array; `acct.home ??= { x, y }` writes the
+  whole struct). On anything else it is refused (`??= needs an Option on the left (u64 is never null): …`).
 
 ### Copies and references
 
@@ -1440,6 +1562,10 @@ export function edit(shape: Mut<Shape>): void {
   refused (`bind struct references with const`).
 - **An annotation makes a copy.** `const p: Point = acct.home` (or `= { x, y }`) is a local struct of its own. Lists
   likewise: `const ys: FixedVec<u64, 4> = acct.xs` is a copy.
+- **A spread copies.** `{ ...p, x: 1n }` copies p's fields at its place in the literal, as `field: p.field` entries
+  would ([structs](language-types.md#spreads-in-struct-literals)). A field holding a struct, list or data enum must
+  be given after the spread (`pos: { ...p.pos }`): JavaScript would share that nested object between the two values,
+  which TypeSOL, copying, could not.
 - **A reference cannot outlive what it names.** Replacing the referenced place (`book.bids.set(i, …)`, `pop()`,
   `clear()`, `acct.p = …`) while the reference is still used afterwards is a compile error, because JavaScript would
   keep the old object: `"q" still refers to a.home; replacing it here would change what "q" reads (in JS it keeps the
@@ -1532,8 +1658,36 @@ export function tally(book: Mut<Book>, extra: Vec<u64>, n: u64): void {
 - `for (const f of [dbl, inc])` runs a list of named functions in turn ([functions](#arrow-functions-and-closures)).
 - `while`, `do … while`, `break` and `continue`. Inside a `switch`, `break` leaves the switch and `continue` the
   enclosing loop, as in JavaScript.
-- Labels (`outer: for …`) and `for … in` are refused.
+- A label names a loop or a block: `break outer` leaves the labeled statement, `continue outer` goes on with the
+  labeled loop's next pass (a `for` runs its update first), from any depth, as in JavaScript. A label on another
+  statement (`done: if (…)`) is refused, and so is a second label on one statement. A `loadAccountMut` view held by a
+  loop the jump leaves is dropped, as at the end of that loop's pass; a plain `break` drops its loop's views too, so
+  the accounts can be loaded again after the loop, and so does a `return` from a helper or a closure for every loop it
+  leaves.
+- `for … in` is refused.
 - There is no iteration limit: loops are bounded by the transaction's compute budget.
+
+```ts
+import { type u64 } from "typesol";
+
+export function firstPair(n: u64, target: u64): u64 {
+  let found = 0n;
+  search: for (let i = 0n; i < n; i++) {
+    for (let j = i + 1n; j < n; j++) {
+      if (j % 3n === 0n) continue search; // next i
+      if (i + j === target) {
+        found = i * 1000n + j;
+        break search; // leaves both loops
+      }
+    }
+  }
+  done: {
+    if (found !== 0n) break done;
+    found = 1n;
+  }
+  return found;
+}
+```
 - Remaining accounts are iterated by index: `for (let i = 0n; i < rest.length; i++) rest.get(i)`.
 
 ## switch
@@ -1693,7 +1847,11 @@ while passing large values by pointer:
 clang inlines most helpers into their callers, so their locals share the caller's 4 KiB stack frame (on SBPF v1 and v2,
 a frame of at most 32,767 bytes, with 256 KiB for all the frames of a call path).
 `/** @noinline */` on a helper keeps it a function of its own with its own frame (a few CU per call), for work with
-large locals of its own (Phoenix's order ids, built after its event recorder's last CPI):
+large locals of its own (Phoenix's order ids, built after its event recorder's last CPI). A program that does not fit
+the stack without it is laid out by the build itself, which keeps helpers out of line as needed
+([Memory](language-basics.md#memory-stack-and-heap)), so `@noinline` is for compute units (a rarely taken path kept out
+of its caller) and for explicit control. `/** @inline */` on a helper keeps the build from doing that to it (clang may
+still keep it out of line on its own); a helper is not both.
 
 ```ts
 import { type Mut, type u64, fixedArray } from "typesol";
@@ -1908,15 +2066,17 @@ may gain a hint line.
 | reassigning a parameter | `n = 3n;` | "n" is const or an argument and cannot be reassigned |
 | writing an argument | `p.x = 3n;` (`p: Point` argument) | instruction arguments are read-only; copy the value into a local first |
 | `for … in` | `for (const k in b) {}` | for … in is not supported: use for (init; cond; step), for (const x of list), while or do … while |
-| labels | `outer: for (…) { break outer; }` | LabeledStatement is not supported in TypeSOL |
+| a label on another statement | `done: if (n > 1n) { break done; }` | a label goes on a loop or a block: done: for (…) { … } (break / continue done) or done: { … } (break done) |
+| `\|\|=` / `&&=` on a non-boolean | `b.value \|\|= n;` | \|\|= works on booleans; on u64 JavaScript would test for 0n: write if (…) b.value = … |
+| `??=` on a non-Option | `b.value ??= n;` | ??= needs an Option on the left (u64 is never null): write b.value = … |
 | truthiness | `if (n) log("x");` | expected boolean, got u64 |
 | indexing with `[ ]` | `b.value = b.xs[0];` | indexing with [ ] is not supported: use .get(i) and .set(i, value), with i a bigint (0n) |
 | array literals as values | `const a = [1n, 2n];` | arrays are only allowed inline as seeds/CPI lists; declare local arrays with fixedArray<T, N>(fill) |
-| untyped object literals, spread | `const o = { a: 1n };` | an object literal needs a struct type here: give it one (const p: Point = { … }), … |
-| `new` | `const m = new Map<u64, u64>();` | this syntax (NewExpression) is not supported in TypeSOL expressions |
+| untyped object literals | `const o = { a: 1n };` | an object literal needs a struct type here: give it one (const p: Point = { … }), … |
+| `new` | `const m = new Map<u64, u64>();` | new is not supported: a program has no Map or Set; keep entries in a FixedVec<T, N> of structs (or a FixedArray), or one account per key (a PDA) |
 | `typeof` | `const t = typeof n;` | typeof is not supported at run time: the types are known when the program compiles |
 | `delete` | `const k = delete b.value;` | The operand of a 'delete' operator must be optional. (TypeScript; on an operand TypeScript accepts: delete is not supported: account fields always exist; set the value instead) |
-| `void` | `const v = void n;` | this syntax (VoidExpression) is not supported in TypeSOL expressions |
+| `void` | `const v = void n;` | void is not supported: call the function as a statement (its result is then unused) |
 | `instanceof` | `if (b instanceof Object) {}` | operator instanceof is not supported |
 | `in` | `if ("value" in b) {}` | operator in is not supported |
 | the comma operator | `y = (b.value = 1n, 2n);` | operator , is not supported |
@@ -1929,7 +2089,15 @@ may gain a hint line.
 | optional fields | `export interface O { v?: u64 }` | optional fields are not supported; use v: Option<T> (null for none) |
 | methods in interfaces | `export interface G { v(): u64 }` | structs may only contain plain fields |
 | enum initializers | `export enum E { A = 1, B = 2 }` | value enum members are numbered 0, 1, 2… in order; leave out initializers |
-| nested `function` declarations | `function inner(x: u64): u64 { return x; }` (in a body) | FunctionDeclaration is not supported in TypeSOL |
+| nested `function` declarations | `function inner(x: u64): u64 { return x; }` (in a body) | function declarations inside a function are not supported: write const inner = (…): T => { … } (a closure), or declare inner at the top level |
+| a function called where it is written | `b.value = ((v: u64): u64 => v)(n);` | a function called where it is written is not supported: bind it first (const f = (…) => …) and call f(…) |
+| `++` / `--` / `+=` as a value | `const y = m++;` | m++ is a statement in TypeSOL, not a value: read m into a const first, then write m++; on its own line |
+| union types | `export function f(x: u64 \| boolean): void {}` | union types (u64 \| boolean) are not supported: a value has one type; use a data enum (…) for a value of several shapes |
+| literal types | `type Side = "bid" \| "ask";` | a union of literal types ("bid" \| "ask") is not supported: use an enum (export enum Side { … }) for named choices, or the integer type itself |
+| intersection types | `export type B = Box & { n: u64 };` | intersection types (Box & { n: u64 }) are not supported: declare an interface that extends the named structs and adds the other fields (…) |
+| `Readonly`, `Pick`, `keyof`, `typeof` and other type operators | `function h(p: Readonly<Point>): u64 { … }` | Readonly<T> is not supported: write T itself (helper parameters are read-only already) |
+| a spread that would share a nested object | `const c: Line = { ...l, n };` (`l.a: Point`) | ...l would copy a, a Point: JavaScript shares that object between the two values, TypeSOL copies it; give a after the spread (a: { ...l.a } copies it in JavaScript too) |
+| a struct passed as its parent | `c.base = c.child;` (`Child extends Base`) | expected a Base: an object literal, another Base; a Child is not used as its parent Base (TypeSOL copies structs where JavaScript shares the object): … |
 | recursion | `function a(x: u64): u64 { return x === 0n ? 0n : a(x - 1n); }` | recursion is not supported: a -> a |
 | `declare function` | `declare function ext(x: u64): u64;` | declare function has no body to compile: a program calls only the helpers it defines and TypeSOL's built-ins (another program is called with a CPI) |
 | overload signatures | `function h(x: u64): u64;` (before `function h(x: u64): u64 { … }`) | overload signatures are not supported: write one function, with an Option<T> parameter for an argument that may be left out |
@@ -5151,8 +5319,8 @@ error. Exit codes: **0** success, **1** failure (compile errors, failed deploy, 
 | `typesol init [<dir>] [--name <program>] [--template counter\|vault\|escrow] [--no-agent-files]` | Create a project ([below](#typesol-init)). |
 | `typesol new <program> [--template counter\|vault\|escrow]` | In a project: add a program, `programs/<program>.ts` and `tests/<program>.test.ts` from the template, and its entry in `typesol.json`. Refuses to overwrite files or reuse a name, and to write through a symbolic link inside the project (a linked `programs/` or `tests/`, or a link where a new file goes). |
 | `typesol doctor [--url <rpc>] [--config <cli config>]` | Check what building, testing and deploying need: Node.js, the platform-tools (and a `toolchain` row: the tested ones, or untested with both versions), the Solana CLI, Docker (optional: only `--docker` builds need it; it says when they run emulated), its keypair, the RPC (`--url`, a cluster moniker, or the CLI config) and the keypair's balance there, and the project. Each problem is printed with the command that fixes it. The last line says what is ready (building and testing, or also deploying) and what the warnings concern. Exit code 1 when building is impossible (Node.js or the platform-tools missing); deploy pieces are warnings. |
-| `typesol build [<program>…] [--sbpf v0\|v1\|v2] [--profile] [--toolchain-strict] [--docker [--typesol-version <v>] [--release-record <file>]] [--quiet]` | In a project: build every program (or those named) into `<out>/<name>/`: `<name>.so`, `<name>.json` (Anchor IDL), `<name>.client.ts` (TypeScript client, see [client.md](client.md)), `<name>.c`, `<name>.build.json` (the TypeSOL, TypeScript, clang and platform-tools versions, the host, the SBPF version, each source's sha256 and the binary's). Each source's sha256 is that of the bytes the compiler read, and the build fails without a manifest when a source or the runtime changes while it runs (an editor saving a file mid-build), so a manifest never pairs a binary with sources that did not make it. With platform-tools other than the tested ones it warns once; `--toolchain-strict` (or `TYPESOL_TOOLCHAIN=strict`) refuses them. The first build creates `<out>/deploy/<name>-keypair.json` and records the address in `typesol.json`; later builds refuse a different keypair. First builds may run at once (several programs, or several processes): the keypair is created exclusively (a process that loses the race uses the winner's key) and `typesol.json` is updated one process at a time and replaced whole, so each address is kept. Without the keypair (a fresh clone, CI) it builds at the recorded address and says so; only `deploy` needs the keypair. `--docker` builds in the pinned container instead ([below](#build---docker-and-verify---docker)). |
-| `typesol build <file.ts> [--out <dir>] [--program-id <keypair.json>] [--sbpf …] [--profile] [--toolchain-strict] [--docker …] [--quiet]` | Outside a project (or a file that is not one of its programs): build that file. Its keypair is `--program-id`, which must exist, or `<out>/<name>-keypair.json`, created on the first build. A project program's `.ts` builds as that program. |
+| `typesol build [<program>…] [--sbpf v0\|v1\|v2] [--profile] [--stack-auto on\|off] [--toolchain-strict] [--docker [--typesol-version <v>] [--release-record <file>]] [--quiet]` | In a project: build every program (or those named) into `<out>/<name>/`: `<name>.so`, `<name>.json` (Anchor IDL), `<name>.client.ts` (TypeScript client, see [client.md](client.md)), `<name>.c`, `<name>.build.json` (the TypeSOL, TypeScript, clang and platform-tools versions, the host, the SBPF version, each source's sha256 and the binary's). Each source's sha256 is that of the bytes the compiler read, and the build fails without a manifest when a source or the runtime changes while it runs (an editor saving a file mid-build), so a manifest never pairs a binary with sources that did not make it. A program that does not fit the stack is laid out another way when it can ([Memory](language-basics.md#memory-stack-and-heap)): each step is printed as a `note:` and recorded in `<name>.build.json` under `stack` (`actions`, in order: `scope`, `noinline` or `heap`, with what each was for, and `frames`, the frames of the functions that did not fit before and after); a program that fits has no `stack` field. `--stack-auto off` makes such a build fail instead, as `const STACK_AUTO = false` in the program does (with `--docker`, write the constant). With platform-tools other than the tested ones it warns once; `--toolchain-strict` (or `TYPESOL_TOOLCHAIN=strict`) refuses them. The first build creates `<out>/deploy/<name>-keypair.json` and records the address in `typesol.json`; later builds refuse a different keypair. First builds may run at once (several programs, or several processes): the keypair is created exclusively (a process that loses the race uses the winner's key) and `typesol.json` is updated one process at a time and replaced whole, so each address is kept. Without the keypair (a fresh clone, CI) it builds at the recorded address and says so; only `deploy` needs the keypair. `--docker` builds in the pinned container instead ([below](#build---docker-and-verify---docker)). |
+| `typesol build <file.ts> [--out <dir>] [--program-id <keypair.json>] [--sbpf …] [--profile] [--stack-auto on\|off] [--toolchain-strict] [--docker …] [--quiet]` | Outside a project (or a file that is not one of its programs): build that file. Its keypair is `--program-id`, which must exist, or `<out>/<name>-keypair.json`, created on the first build. A project program's `.ts` builds as that program. |
 | `typesol check [<program>… \| <file.ts>] [--json] [--stdin \| --files]` | Type-check and validate without building. In a project, no argument checks every program (or those named) and exits 1 if any has errors. `--json` prints `{ ok, diagnostics: [{ file, line, column, message }] }`, always (a missing file or unreadable `--files` input is a diagnostic too, exit 1 or 2); `--stdin` checks the text given on stdin as that file (its imports come from disk); `--files` reads `{ "files": { "<absolute path>": "<text>", … } }` from stdin and checks with those texts instead of the disk (an editor's unsaved buffers). |
 | `typesol clone [<address>…] [--url <rpc>] [--config <cli config>] [--out <dir>]` | Copy cluster accounts and programs for the tests (Anchor's `[test.validator.clone]`): each account to `<address>.json` (lamports, owner, data), each program to `<address>.so` (its ELF, from the ProgramData account for upgradeable programs), in `tests/accounts` (`"accounts"` in `typesol.json`) or `--out`. Without addresses it clones the project's `"clone"` list. `testProgram` loads that directory into its LiteSVM; commit it so the tests run offline. |
 | `typesol emit-c <file.ts> [--out <file.c>] [--profile]` | Print or write the generated C. |
@@ -5681,6 +5849,21 @@ local's name and the source line near it; the locals of an inlined helper show a
 may be them). Helpers are often inlined into their instruction, so their locals count toward its frame: mark one `/**
 @noinline */` to give it a 4 KiB frame of its own (a few compute units per call), or declare a large local list or
 struct of an instruction `/** @heap */` to keep it on the heap (about 18 CU for the allocation).
+
+The build tries those itself before it gives this error ([Memory](language-basics.md#memory-stack-and-heap)): when they
+were not enough, the message ends with "To fit, the build also tried …", and lists the locals the heap could not hold.
+What is left is usually a helper's own locals (the build keeps a helper's locals on the stack: it may run many times,
+and the heap is never freed) or one local larger than the heap. With `const STACK_AUTO = false` (or `--stack-auto off`)
+the build does not try, and gives the error as it is.
+
+### "note: instruction X did not fit the stack …"
+
+Not an error: the program did not fit the stack as written, and the build laid it out another way (the notes after it
+say how, and `<name>.build.json` records it under `stack`). Its binary differs from what the source would give if it
+fitted, so a port comparing compute units with its original should look at the notes: a helper kept out of line costs
+about 10 compute units per call, a local on the heap about 17 and its bytes of heap. Declaring the same yourself
+(`/** @noinline */`, `/** @heap */`) or binding large values as references instead of copies gives the same or better,
+and `/** @inline */` or `/** @stack */` keeps the build from choosing a helper or a local.
 
 ### "… needs N bytes of stack; SBPF v1 allows one function at most 32767"
 
@@ -6408,7 +6591,11 @@ Useful today, but may still change before 1.0 (each change listed in the CHANGEL
 - Constant expressions (0.43.0): top-level integer constants folded from literals and earlier constants, a typed
   one computed in its type.
 - Comma-separated `for` updates and initializers (0.43.0).
-- Stack room (0.43.0): `/** @noinline */` helpers and `/** @heap */` locals.
+- Stack room (0.43.0): `/** @noinline */` helpers and `/** @heap */` locals. A program that does not fit the stack is
+  laid out by the build (statements in blocks of their own, helpers kept out of line, an instruction's locals on the
+  heap), with `STACK_AUTO`, `--stack-auto`, `/** @inline */` and `/** @stack */` to turn it off (unreleased). Which
+  steps it takes, and so the bytes of a program that did not fit as written, may change between releases; a program
+  that fits is never laid out.
 - Local `FixedVec` / `FixedArray` lists of structs, `FixedVec.pushAll`, the instruction data as a list (`slice`,
   `InstructionBytes` helper parameters), `invokeInstruction` in helpers (0.42.0); local FixedVecs given for read-only
   `FixedVec<T, N>` / `Vec<T>` helper parameters (0.43.0).

@@ -1,6 +1,6 @@
 import ts from "typescript";
 import { heapVecOf, resolveScalarType, structNameOf, typesolName } from "../analyze.js";
-import { INT_INFO, type FieldType, type Helper, type ValueType, isScalar, isWritable, sameType, scalarSize, typeName } from "../model.js";
+import { INT_INFO, type FieldType, type Helper, type StructDef, type ValueType, isScalar, isWritable, sameType, scalarSize, typeName } from "../model.js";
 import {
   U64,
   BOOL,
@@ -547,6 +547,21 @@ export abstract class StorageEmitter extends AliasEmitter {
     }
   }
 
+  /**
+   * Why a struct value cannot stand for another struct type it extends (`interface Child extends Base`, a Child passed
+   * as a Base): JavaScript passes the same object, which TypeSOL would copy (or cut to the parent's fields). Empty when
+   * the types are not related.
+   */
+  protected parentNote(from: FieldType | ValueType | undefined, want: FieldType | ValueType, node?: ts.Expression): string {
+    if (!from && node) {
+      const a = this.accountAt(node);
+      if (a && "struct" in a.kind && a.kind.struct) from = { kind: "struct", name: a.kind.struct.name };
+    }
+    if (from?.kind !== "struct" || want.kind !== "struct") return "";
+    if (!this.model.structs.get(from.name)?.ancestors?.includes(want.name)) return "";
+    return `; a ${from.name} is not used as its parent ${want.name} (TypeSOL copies structs where JavaScript shares the object): build a ${want.name} from its fields with { ...value } or { field: value.field, … }`;
+  }
+
   protected storageValueType(t: FieldType): ValueType | undefined {
     if (isScalar(t)) return t;
     if (t.kind === "fstring" || t.kind === "string") return STRING;
@@ -585,7 +600,13 @@ export abstract class StorageEmitter extends AliasEmitter {
       if (p === kindProp) continue;
       if (ts.isPropertyAssignment(p) && ts.isIdentifier(p.name)) given.set(p.name.text, p.initializer);
       else if (ts.isShorthandPropertyAssignment(p)) given.set(p.name.text, p.name);
-      else this.fail(p, "use plain `field: value` entries");
+      else
+        this.fail(
+          p,
+          ts.isSpreadAssignment(p)
+            ? 'spread (...) is not supported in a data enum literal: write kind: "Variant" and each field'
+            : "use plain `field: value` entries",
+        );
     }
     for (const k of given.keys()) if (!variant.fields.some((f) => f.name === k)) this.fail(valueNode, `${e.name}.${variant.name} has no field "${k}"`);
     const writeFields = (base: string | ((field: string) => string)) => {
@@ -665,7 +686,8 @@ export abstract class StorageEmitter extends AliasEmitter {
         if (free > 0) this.line(`ts_memzero_bulk(${els.length ? `(uint8_t *)${lv}.items + ${els.length * size}` : `${lv}.items`}, ${free});`);
         this.line(`${lv}.len = ${els.length};`);
         els.forEach((e, i) => {
-          if (ts.isSpreadElement(e)) this.fail(e, "list the elements one by one");
+          if (ts.isSpreadElement(e))
+            this.fail(e, "spread (...) in a list literal is not supported: list the elements one by one, or add a whole list with pushAll(…)");
           const sub: Ref = { lv: `${lv}.items[${i}]`, type: t.elem, writable: true };
           const vt = this.storageValueType(t.elem);
           if (vt) this.line(this.writeStorage(sub, this.ownedString(this.expect(this.expr(e, vt), vt, e)).c) + ";");
@@ -691,6 +713,7 @@ export abstract class StorageEmitter extends AliasEmitter {
     if (ts.isObjectLiteralExpression(valueNode)) {
       if (target.type.kind !== "struct") this.fail(valueNode, `expected a ${typeName(target.type)}, not an object literal`);
       const s = this.model.structs.get(target.type.name)!;
+      if (valueNode.properties.some((p) => ts.isSpreadAssignment(p))) return this.spreadLiteral(target, s, valueNode, fresh);
       const given = new Map<string, ts.Expression>();
       for (const p of valueNode.properties) {
         if (ts.isPropertyAssignment(p) && ts.isIdentifier(p.name)) given.set(p.name.text, p.initializer);
@@ -775,12 +798,97 @@ export abstract class StorageEmitter extends AliasEmitter {
     if (!src || !sameType(src.type, target.type))
       this.fail(
         valueNode,
-        `expected a ${typeName(target.type)}: an object literal, another ${typeName(target.type)}${target.type.kind === "vec" && target.type.cap !== undefined ? " or a Vec of the same elements" : ""}`,
+        `expected a ${typeName(target.type)}: an object literal, another ${typeName(target.type)}${target.type.kind === "vec" && target.type.cap !== undefined ? " or a Vec of the same elements" : ""}${this.parentNote(src?.type, target.type, valueNode)}`,
       );
     // Same-typed places are either distinct, identical (`a.p = a.p`) or, through native views of one account at
     // different offsets, overlapping: TS_COPY leaves the source's old bytes either way (below the threshold every byte
     // is loaded before any is stored, from it the memmove syscall copies them as copy_within does).
     this.line(`${copyMacro(target.lv, src.lv)}(&${target.lv}, &${src.lv}, sizeof(${target.lv}));`);
+  }
+
+  /**
+   * `{ ...p, x: 1n }` / `{ x: 1n, ...p }`: entries in source order, each evaluated once, a later one overwriting an
+   * earlier one, as in JS. `...p` copies p's fields at that point, as `field: p.field` would (a struct field is copied
+   * whole, as assignment copies). p is a struct of the literal's type, one it extends (its fields are copied), or one
+   * extending it (the literal's fields are copied from it); a struct account is one too. The value is built in a
+   * temporary unless the target is fresh, so `acct.p = { ...acct.p, x: acct.p.y }` reads the old fields.
+   */
+  private spreadLiteral(target: Ref, s: StructDef, valueNode: ts.ObjectLiteralExpression, fresh: boolean): void {
+    if (s.size === undefined || s.vec) this.fail(valueNode, `${s.name} has variable-size fields: spread (...) copies fixed-size structs; write each field`);
+    type Entry = { name: string; e: ts.Expression; node: ts.Node } | { spread: ts.Expression; fields: string[]; whole: boolean };
+    const entries: Entry[] = [];
+    const covered = new Set<string>();
+    for (const p of valueNode.properties) {
+      if (ts.isPropertyAssignment(p) && ts.isIdentifier(p.name)) entries.push({ name: p.name.text, e: p.initializer, node: p });
+      else if (ts.isShorthandPropertyAssignment(p)) entries.push({ name: p.name.text, e: p.name, node: p });
+      else if (ts.isSpreadAssignment(p)) {
+        // The source's type, found without emitting anything: its C is emitted in order below.
+        const src = this.probe(() => this.spreadSource(p.expression));
+        if (!src) {
+          this.spreadSource(p.expression); // reports why
+          this.fail(p.expression, "...value takes a struct: a local, a field, a struct account or a helper's struct parameter");
+        }
+        const from = this.model.structs.get(src.name)!;
+        const related = from.name === s.name || s.ancestors?.includes(from.name) || from.ancestors?.includes(s.name);
+        if (!related)
+          this.fail(
+            p.expression,
+            `...${p.expression.getText()} is a ${from.name}, not a ${s.name}: spread a ${s.name}, a struct ${s.name} extends, or one that extends ${s.name}`,
+          );
+        if (from.size === undefined || from.vec) this.fail(p.expression, `${from.name} has variable-size fields: spread (...) copies fixed-size structs`);
+        // A parent copies its own fields; a child, the literal's (it has them all).
+        const fields = (s.ancestors?.includes(from.name) ? from : s).fields.map((f) => f.name);
+        for (const f of fields) covered.add(f);
+        entries.push({ spread: p.expression, fields, whole: from.name === s.name });
+      } else this.fail(p, "use plain `field: value` entries or ...value");
+    }
+    for (const en of entries) if ("name" in en && !s.fields.some((f) => f.name === en.name)) this.fail(en.node, `${s.name} has no field "${en.name}"`);
+    // A nested struct, list or enum value is an object JavaScript would share between the spread value and the new one,
+    // where TypeSOL copies it: such a field is given after the spread (`pos: { ...p.pos }` is a copy in JS too).
+    entries.forEach((en, i) => {
+      if (!("spread" in en)) return;
+      for (const name of en.fields) {
+        const t = s.fields.find((f) => f.name === name)!.type;
+        const shared =
+          t.kind === "struct" ||
+          t.kind === "array" ||
+          t.kind === "vec" ||
+          t.kind === "dataEnum" ||
+          (t.kind === "option" && t.inner.kind !== "int" && t.inner.kind !== "bool" && t.inner.kind !== "pubkey" && t.inner.kind !== "enum");
+        if (shared && !entries.slice(i + 1).some((later) => "name" in later && later.name === name))
+          this.fail(
+            en.spread,
+            `...${en.spread.getText()} would copy ${name}, a ${typeName(t)}: JavaScript shares that object between the two values, TypeSOL copies it; give ${name} after the spread${t.kind === "struct" ? ` (${name}: { ...${en.spread.getText()}.${name} } copies it in JavaScript too)` : ""}`,
+          );
+      }
+    });
+    for (const en of entries) if ("name" in en) covered.add(en.name);
+    for (const f of s.fields) if (!covered.has(f.name)) this.fail(valueNode, `missing field "${f.name}" of ${s.name}`);
+    const tmp = fresh ? undefined : this.tmp("st");
+    if (tmp) this.line(`TSS_${s.name} ${tmp};`);
+    const into = tmp ?? target.lv;
+    for (const en of entries) {
+      if ("spread" in en) {
+        const src = this.spreadSource(en.spread)!;
+        if (en.whole) this.line(`${copyMacro(into, src.lv)}(&${into}, &${src.lv}, sizeof(${into}));`);
+        else for (const f of en.fields) this.line(`${copyMacro(into, src.lv)}(&${into}.${f}, &${src.lv}.${f}, sizeof(${into}.${f}));`);
+        continue;
+      }
+      const f = s.fields.find((x) => x.name === en.name)!;
+      const sub: Ref = { lv: `${into}.${f.name}`, type: f.type, writable: true };
+      const vt = this.storageValueType(f.type);
+      if (vt) this.line(this.writeStorage(sub, this.expect(this.expr(en.e, vt), vt, en.e).c) + ";");
+      else this.writeAggregate(sub, en.e, true);
+    }
+    if (tmp) this.line(`TS_MEMCPY(&${target.lv}, &${tmp}, sizeof(${tmp}));`);
+  }
+
+  /** The struct place `...value` copies from: a struct place, or a whole struct account. */
+  private spreadSource(node: ts.Expression): (Ref & { name: string }) | undefined {
+    let src = this.ref(node) ?? this.wholeAccount(node);
+    if (src && src.type.kind === "option" && src.type.inner.kind === "struct") src = this.someValue(src);
+    if (!src || src.type.kind !== "struct") return undefined;
+    return { ...src, name: src.type.name };
   }
 
   /** `fixedVec([…])` or `[…]`: a list literal, which writeAggregate builds in a fresh target with its free slots zeroed. */

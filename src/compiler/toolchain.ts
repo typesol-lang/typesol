@@ -1,5 +1,5 @@
 import { execFileSync, spawnSync } from "node:child_process";
-import { existsSync, readFileSync, readdirSync, realpathSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -156,7 +156,7 @@ export function builtinsCflags(sbpf: Sbpf = "v0"): string[] {
  * reports it cannot lay out (its own messages, printed while clang still succeeds), and on SBPF v1 and v2 a call path
  * whose frames together pass 256 KiB (from the linked program's calls and frame-pointer adjustments).
  */
-export function buildSharedObject(cFile: string, outSo: string, sbpf: Sbpf = "v0", tc = findToolchain(sbpf)): void {
+export function buildSharedObject(cFile: string, outSo: string, sbpf: Sbpf = "v0", tc = findToolchain(sbpf), opts: { brief?: boolean } = {}): void {
   const obj = outSo.replace(/\.so$/, ".o");
   const builtinsObj = outSo.replace(/\.so$/, ".builtins.o");
   const cflags = sbfCflags(sbpf);
@@ -171,8 +171,11 @@ export function buildSharedObject(cFile: string, outSo: string, sbpf: Sbpf = "v0
       throw backend;
     }
   } catch (e) {
+    if (e instanceof StackLimitError) throw e;
     const message = (e as Error).message;
     if (!STACK_OVER.test(message)) throw e;
+    // `brief` (a build trying another layout): the functions and sizes only, without the second compile.
+    if (opts.brief) throw stackError(message, new Map(), "", sbpf);
     // Compiled again with debug info for clang's frame layout: which locals take the room.
     const layoutFlags = cflags.filter((f) => f !== "-Werror" && !f.startsWith("-Wframe-larger-than"));
     const res = spawnSync(tc.clang, [...layoutFlags, ...incs, "-g", "-w", "-Rpass-analysis=stack-frame-layout", "-o", obj, "-c", cFile], {
@@ -528,6 +531,55 @@ export function checkToolchain(info: ToolchainInfo = toolchainInfo(), warn: (mes
 
 const STACK_OVER = /stack frame size \((\d+)\) exceeds limit \((\d+)\) in '(\w+)'/;
 
+/** One way a program's stack does not fit, by C function (`ix_<name>`, `fn_<name>`, a loop's `…__loopN`, `entrypoint`). */
+export interface StackFailure {
+  /**
+   * "frame": the function's frame is over the limit (clang's -Wframe-larger-than); "call": a call in it passes
+   * arguments past its frame, "offset": its frame passes the backend's largest offset (the SBF backend's messages);
+   * "path": SBPF v1/v2, the deepest call path's frames together pass 256 KiB (`fn` is the instruction on it).
+   */
+  kind: "frame" | "call" | "offset" | "path";
+  fn: string;
+  /** The frame (or, for a path, the path's frames together) in bytes, and the limit, when the message gives them. */
+  bytes?: number;
+  limit?: number;
+  /** A path's functions from the entrypoint, with their frames, when the linked program could be named. */
+  path?: { fn: string; frame: number }[];
+}
+
+/** A build refused because the program's stack does not fit: the message, and what did not fit. */
+export class StackLimitError extends Error {
+  constructor(
+    readonly failures: StackFailure[],
+    message: string,
+  ) {
+    super(message);
+    this.name = "StackLimitError";
+  }
+}
+
+/**
+ * The stack frame of every function clang keeps in the object (helpers it inlined everywhere have none), from a
+ * compile of `cFile` with the build's flags but no frame limit, and -fstack-usage. Nothing is kept of that compile.
+ */
+export function measureFrames(cFile: string, sbpf: Sbpf = "v0", tc = findToolchain(sbpf)): Map<string, number> {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "typesol-frames-"));
+  try {
+    const obj = path.join(dir, "m.o");
+    const flags = sbfCflags(sbpf).filter((f) => f !== "-Werror" && !f.startsWith("-Wframe-larger-than"));
+    const incs = tc.includes.flatMap((i, n) => (n < 2 ? ["-isystem", i] : ["-I", i]));
+    run(tc.clang, [...flags, ...incs, "-w", "-fstack-usage", "-o", obj, "-c", cFile]);
+    const out = new Map<string, number>();
+    for (const l of readFileSync(path.join(dir, "m.su"), "utf8").split("\n")) {
+      const m = /:([A-Za-z_]\w*)\t(\d+)\t/.exec(l);
+      if (m) out.set(m[1]!, Number(m[2]));
+    }
+    return out;
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
 /** One variable slot of a function's stack frame as clang laid it out: its size and the C variables sharing it. */
 export interface FrameSlot {
   size: number;
@@ -562,7 +614,7 @@ export function frameLayouts(remarks: string): Map<string, FrameSlot[]> {
  * clang's frame-size errors in the program's terms: which instruction or helper, how much, the locals that take the
  * room (from `layouts`, clang's frame layout of the generated C `c`) and what to do.
  */
-export function stackError(message: string, layouts = new Map<string, FrameSlot[]>(), c = "", sbpf: Sbpf = "v0"): Error {
+export function stackError(message: string, layouts = new Map<string, FrameSlot[]>(), c = "", sbpf: Sbpf = "v0"): StackLimitError {
   const over = [...message.matchAll(new RegExp(STACK_OVER.source, "g"))];
   // clang inlines helpers into their callers, so an instruction's frame includes theirs.
   const what = (fn: string) =>
@@ -665,7 +717,8 @@ export function stackError(message: string, layouts = new Map<string, FrameSlot[
       ? (m: RegExpMatchArray) => `SBPF v0 gives each function ${m[2]}`
       : (m: RegExpMatchArray) =>
           `SBPF ${sbpf} allows one function at most ${m[2]} (a load or store reaches its slot with a 16-bit offset, so a larger frame would read and write the wrong memory)`;
-  return new Error(
+  return new StackLimitError(
+    over.map((m) => ({ kind: "frame" as const, fn: m[3]!, bytes: Number(m[1]), limit: Number(m[2]) })),
     over.map((m) => `${what(m[3]!)} needs ${m[1]} bytes of stack; ${limit(m)}${locals(m[3]!)}`).join("\n") +
       (sbpf === "v0"
         ? "\nKeep large structs and arrays in account data (bind them with const: a reference, not a copy), give a large local list or struct its own room with /** @heap */ (in an instruction), or move work that needs large locals of its own into a /** @noinline */ helper, which gets its own 4 KiB frame."
@@ -715,7 +768,7 @@ const BACKEND_OFFSET = /^Error: Function (\w+) Stack offset of (\d+) exceeded ma
  * call that passes arguments on the stack, past a frame at the limit) and "Function F Stack offset of N exceeded max
  * offset of M". Either way the program it builds may compute wrong results.
  */
-export function backendStackError(stderr: string, sbpf: Sbpf = "v0", c = ""): Error | undefined {
+export function backendStackError(stderr: string, sbpf: Sbpf = "v0", c = ""): StackLimitError | undefined {
   const lines = stderr.split("\n");
   const calls = [...new Set(lines.flatMap((l) => BACKEND_CALL.exec(l)?.[1] ?? []))];
   const offsets = new Map<string, RegExpExecArray>();
@@ -765,7 +818,13 @@ export function backendStackError(stderr: string, sbpf: Sbpf = "v0", c = ""): Er
         "\nKeep large structs and arrays in account data (bind them with const: a reference, not a copy), give a large local list or struct its own room with /** @heap */ (in an instruction), or move work that needs large locals of its own into a /** @noinline */ helper.",
     ),
   ];
-  return new Error(parts.join("\n"));
+  return new StackLimitError(
+    [
+      ...calls.map((fn) => ({ kind: "call" as const, fn })),
+      ...[...offsets.values()].map((m) => ({ kind: "offset" as const, fn: m[1]!, bytes: Number(m[2]), limit: Number(m[3]) })),
+    ],
+    parts.join("\n"),
+  );
 }
 
 /** The deepest call path of a linked SBPF v1/v2 program: its functions (by address) and their frames together. */
@@ -930,7 +989,7 @@ export function functionSymbols(named: Buffer, stripped: Buffer): Map<number, st
 }
 
 /** The error for a call path whose frames pass SBPF v1/v2's 256 KiB of stack. */
-export function callPathError(deepest: CallPath, names: Map<number, string>, sbpf: Sbpf): Error {
+export function callPathError(deepest: CallPath, names: Map<number, string>, sbpf: Sbpf): StackLimitError {
   const what = (fn: string) => (fn.startsWith("ix_") ? `instruction ${fn.slice(3)}` : fn.startsWith("fn_") ? `${fn.slice(3)}()` : fn);
   const steps = deepest.path.map(
     (p) =>
@@ -939,7 +998,17 @@ export function callPathError(deepest: CallPath, names: Map<number, string>, sbp
         return n ? what(n) : `.text+0x${p.address.toString(16)}`;
       })()} ${p.frame}`,
   );
-  return new Error(
+  const named = deepest.path.map((p) => names.get(p.address));
+  return new StackLimitError(
+    [
+      {
+        kind: "path",
+        fn: named.find((n) => n?.startsWith("ix_")) ?? "entrypoint",
+        bytes: deepest.bytes,
+        limit: STACK_TOTAL_V1,
+        path: named.every((n) => n !== undefined) ? deepest.path.map((p, i) => ({ fn: named[i]!, frame: p.frame })) : undefined,
+      },
+    ],
     `the deepest call path needs ${deepest.bytes} bytes of stack; SBPF ${sbpf} gives all the frames of a call path together ${STACK_TOTAL_V1} (256 KiB), and past that the program fails with an access violation\n` +
       `  path (function and frame bytes): ${steps.join(" -> ")}\n` +
       "Keep large structs and arrays in account data (bind them with const: a reference, not a copy), give a large local list or struct of an instruction its own room with /** @heap */, or call the helpers with large frames one after another instead of from each other.",

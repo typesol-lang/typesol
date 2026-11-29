@@ -30,6 +30,7 @@ import {
   fitSuffix,
 } from "./shared.js";
 import { StatementEmitter } from "./statements.js";
+import { settleScopes } from "./outline.js";
 /**
  * One instruction or helper as a C function: the instruction prologue (account checks, constraints and
  * argument decoding), the body, and the epilogue.
@@ -47,7 +48,8 @@ export class FunctionEmitter extends StatementEmitter {
     for (const stmt of h.statements) this.reporter.guard(() => this.statement(stmt));
     // A helper with a result must return one; falling off the end would leave it unset.
     const end = h.returns ? `  TS_FAIL(TS_ERR_NO_RETURN, "TypeSOL: ${h.display} ended without returning a value");` : `  return SUCCESS;`;
-    return [...this.outlinedLoops, `${helperSignature(h)} {`, ...this.hoisted, ...this.lines, end, `}`].join("\n");
+    const text = [...this.outlinedLoops, `${helperSignature(h, this.stack.noinline)} {`, ...this.hoisted, ...this.lines, end, `}`].join("\n");
+    return this.scopeTemps ? settleScopes(text) : text;
   }
 
   emitInstruction(): string {
@@ -530,7 +532,8 @@ export class FunctionEmitter extends StatementEmitter {
     // The Clock cache is declared first: a constraint (in the head) may read the Clock before the body does.
     const clock = this.hoisted.filter((l) => l.includes("ts_clk_ok"));
     const hoisted = this.hoisted.filter((l) => !clock.includes(l));
-    return [...this.outlinedLoops, head[0]!, ...clock, ...head.slice(1), ...hoisted, ...this.lines, ...end, `}`].join("\n");
+    const text = [...this.outlinedLoops, head[0]!, ...clock, ...head.slice(1), ...hoisted, ...this.lines, ...end, `}`].join("\n");
+    return this.scopeTemps ? settleScopes(text) : text;
   }
 
   /**

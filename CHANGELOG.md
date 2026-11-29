@@ -68,6 +68,20 @@ unchanged.
   caller, and the helpers it calls stay on the path) and refuses one over 262,144 bytes, listing the path with each
   function's frame. An indirect call, which TypeSOL does not generate, would make the path unmeasurable; such a program
   is refused with a request to report it.
+- Added: a program that does not fit the stack (any of the three refusals above, or a v0 frame over 4 KiB) is laid out
+  another way by the build before it gives up, in a fixed order, measuring with clang after each step: (1) the
+  statements of the function that does not fit, and of the helpers inlined into it, get C blocks of their own, so clang
+  can give the temporaries of different statements one slot (three struct literals assigned to account fields went
+  from a 4,352-byte frame to 1,472); (2) helpers inlined into it are kept out of line, as `@noinline` would, largest
+  frame first, never one that takes a function or is marked `/** @inline */` (about 10 compute units per call);
+  (3) in an instruction, its largest list and struct locals, and the struct results of helpers it holds, go on the
+  heap, as `@heap` would put them (one allocation per declaration or call site, reused by a loop; about 17 compute
+  units each), while the instruction's heap locals together fit in the heap, never one marked `/** @stack */`. Each
+  step is printed as a note and recorded in `<name>.build.json` (`stack`: the actions in order, and the frames before
+  and after); `typesol verify` takes the same steps from the same sources. When none is enough, the error is the one
+  the build gave before, with a line saying what was tried. `const STACK_AUTO = false` in the program, or
+  `typesol build --stack-auto off`, turns it off. A program that fits is not touched: none of this runs for it, its C
+  and binary are the same as before, and its manifest has no `stack` field (docs/language-basics.md, "Memory").
 - The documentation said the stack limit "does not apply" on SBPF v1 and v2. It now says that the 4 KiB per-function
   limit is lifted there, but a frame holds at most 32,767 bytes and the whole stack 256 KiB (docs/language-basics.md,
   docs/troubleshooting.md, docs/language-statements.md, docs/language-types.md).
@@ -86,6 +100,47 @@ unchanged.
   JavaScript gives `AC`, and `` s += `[${f()}]` `` gave `B[C]` for `A[C]`. The value of `s` from before the right side
   ran is now the one appended to. The generated C is unchanged when the right side does not write `s`. Account text
   (`FixedString` fields) and `s = s + x` already read the left side first.
+- Added: `type Point = { x: u64; y: u64 }` is a struct, as `interface Point { … }` is: account data, arguments, results,
+  events, helper parameters and fields of other structs. An object type with `kind: "Name"` stays a data enum of one
+  variant. Generic object types, intersection types and account groups written as object types are refused with a
+  message saying what to write.
+- Added: `interface B extends A, C { … }` with structs of the program as parents: B's fields are A's, then C's, then
+  its own, in that order (its layout and its IDL order). A field in two parents with one type is one field; differing
+  types, redeclaring an inherited field, generic parents, data enums and account groups as parents are refused. A `B`
+  is not passed or assigned where an `A` is expected (JavaScript would pass the object itself, which TypeSOL, copying
+  structs, cannot reproduce): the message says to write `{ ...b }`.
+- Added: spreads in struct literals, `{ ...p, x: 1n }` and `{ x: 1n, ...p }`, with p a struct place or struct account
+  of the literal's type, a parent of it or a child of it. Entries run left to right, each once, later ones winning, and
+  a spread reads p's fields at its place, as in JavaScript. A spread copies as assignment does; a field holding a
+  struct, list or data enum (which JavaScript would share between the two values) must be given after the spread
+  (`pos: { ...p.pos }`), else the literal is refused. Spreads in `emit<T>(…)`, data enum literals, list literals and
+  built-ins' object arguments are refused.
+- Added: labeled statements. `break label` and `continue label` on `for`, `for … of`, `while` and `do … while` at any
+  depth, and `break label` out of a labeled block, as in JavaScript (a `for`'s update runs on `continue label`). A label
+  on any other statement, and two labels on one, are refused. A `loadAccountMut` view held by a loop the jump leaves is
+  dropped first, as at the end of that loop's pass.
+- Added: `x ||= v` and `x &&= v` on booleans and `x ??= v` on Options (also of a struct), wherever `x = v` is accepted:
+  the place is found once and `v` runs, and is written, only when JavaScript would run it. On other types they are
+  refused, with the `if` to write instead.
+- A `const c: Action = cond ? { kind: "A", … } : { kind: "B" }` local of a data enum compiles (it was refused with
+  "expected a Action"), and a lone `;` statement is accepted.
+- Messages: the first error now names the construct and what to write for type forms TypeSOL does not have (unions of
+  types or literals, `Readonly<T>`, `Pick<…>` and the other utility types, `keyof`, `typeof` and indexed access in a
+  type, type predicates, function-typed fields), nested `function` declarations, `x++` and `x += …` used as values,
+  `void`, `new`, `debugger`, `satisfies` on an object literal, `this`, `f.call(…)`, a function called where it is
+  written, one instruction calling another, `for … of` over a string, a string's `.length` used as a `u64`, `let` on a
+  struct, spreads in list literals, re-exports and export lists, and generic helpers whose type parameter cannot be
+  inferred. The errors that only followed from a first one (a call of the refused nested function, uses of a refused
+  local, a parameter naming a struct whose declaration failed) are no longer reported.
+- Fixed: a plain `break` out of a loop whose body held a `loadAccountMut` view left the view's claim in place, so
+  loading the same account again after the loop failed with 2040 (JavaScript has no such failure). The claim is now
+  dropped before the `break`, as the end of a pass drops it. Programs without such a loop build to the same C.
+- Fixed: a `return` from inside such a loop in a helper or a closure left the claim in place too, so the caller
+  failed with 2040 when it loaded the same account again. The views of every loop the `return` leaves are now dropped
+  before it (a `return` of an instruction needs nothing: no code of it runs after). Programs without such a return
+  build to the same C.
+- Programs that built before build to the same C: the generated C of the 263 programs under examples/, showcase/ and
+  test/fixtures that build is byte-identical before and after these changes (scripts/codegen-snapshot.ts).
 
 ## 0.50.0 — 2026-11-26
 

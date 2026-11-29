@@ -131,6 +131,21 @@ may be them). Helpers are often inlined into their instruction, so their locals 
 @noinline */` to give it a 4 KiB frame of its own (a few compute units per call), or declare a large local list or
 struct of an instruction `/** @heap */` to keep it on the heap (about 18 CU for the allocation).
 
+The build tries those itself before it gives this error ([Memory](language-basics.md#memory-stack-and-heap)): when they
+were not enough, the message ends with "To fit, the build also tried …", and lists the locals the heap could not hold.
+What is left is usually a helper's own locals (the build keeps a helper's locals on the stack: it may run many times,
+and the heap is never freed) or one local larger than the heap. With `const STACK_AUTO = false` (or `--stack-auto off`)
+the build does not try, and gives the error as it is.
+
+### "note: instruction X did not fit the stack …"
+
+Not an error: the program did not fit the stack as written, and the build laid it out another way (the notes after it
+say how, and `<name>.build.json` records it under `stack`). Its binary differs from what the source would give if it
+fitted, so a port comparing compute units with its original should look at the notes: a helper kept out of line costs
+about 10 compute units per call, a local on the heap about 17 and its bytes of heap. Declaring the same yourself
+(`/** @noinline */`, `/** @heap */`) or binding large values as references instead of copies gives the same or better,
+and `/** @inline */` or `/** @stack */` keeps the build from choosing a helper or a local.
+
 ### "… needs N bytes of stack; SBPF v1 allows one function at most 32767"
 
 On SBPF v1 and v2 a load or store reaches its stack slot with a signed 16-bit offset, so a frame over 32,767 bytes

@@ -10,8 +10,9 @@ In short, a function body may contain:
 | --- | --- |
 | `const`, `let` | one name each, with an initializer ([declarations](#declarations)) |
 | assignment, `+=` … `>>=`, `++`, `--` | checked arithmetic ([types](language-types.md#integers)) |
+| `\|\|=`, `&&=`, `??=` | [logical assignment](#logical-assignment): booleans, Options |
 | `if` / `else`, `? :`, `&&`, `\|\|`, `!` | conditions are `boolean` |
-| `for`, `for … of`, `while`, `do … while`, `break`, `continue` | [loops](#loops) |
+| `for`, `for … of`, `while`, `do … while`, `break`, `continue` | [loops](#loops), labeled too (`outer: for …`) |
 | `switch` | on integers, enums and a data enum's `kind` |
 | `return` | |
 | calls | helpers, closures, built-ins, account methods |
@@ -65,7 +66,39 @@ You can assign to a local, a field of a writable account (`Mut<T>`), a field of 
 read-only; copy the value into a local first`), and so are helper parameters (see [Inout](#inout-parameters)).
 
 Compound assignments (`+=`, `-=`, `*=`, `/=`, `%=`, `**=`, `&=`, `|=`, `^=`, `<<=`, `>>=`) and `++` / `--` are
-checked like the operators they stand for.
+checked like the operators they stand for. All of them are statements: used as a value (`const y = x++`, `f(x += 1n)`)
+they are refused (`x++ is a statement in TypeSOL, not a value: …`).
+
+### Logical assignment
+
+```ts
+import { type Mut, type Option, type u64 } from "typesol";
+
+export interface Prefs {
+  seen: boolean;
+  open: boolean;
+  limit: Option<u64>;
+}
+
+function fallback(): u64 {
+  return 100n;
+}
+
+export function touch(prefs: Mut<Prefs>, now: boolean): void {
+  prefs.seen ||= now; // written only when seen is false
+  prefs.open &&= now; // written only when open is true
+  prefs.limit ??= fallback(); // fallback() runs only when limit is empty
+}
+```
+
+- `x ||= v`, `x &&= v` and `x ??= v` work wherever `x = v` does (a local, a field of a writable account or of a local
+  struct, a list element's field), as JavaScript runs them: the place is found once, its value read, and only when it
+  decides so (false for `||=`, true for `&&=`, empty for `??=`) is `v` evaluated and written. Otherwise `v` does not
+  run and nothing is written.
+- `||=` and `&&=` take booleans. On an integer, JavaScript would test for `0n`, which TypeSOL does not do implicitly:
+  `||= works on booleans; on u64 JavaScript would test for 0n: write if (…) x = …`.
+- `??=` takes an `Option` (of an integer, boolean, `Pubkey`, struct or array; `acct.home ??= { x, y }` writes the
+  whole struct). On anything else it is refused (`??= needs an Option on the left (u64 is never null): …`).
 
 ### Copies and references
 
@@ -100,6 +133,10 @@ export function edit(shape: Mut<Shape>): void {
   refused (`bind struct references with const`).
 - **An annotation makes a copy.** `const p: Point = acct.home` (or `= { x, y }`) is a local struct of its own. Lists
   likewise: `const ys: FixedVec<u64, 4> = acct.xs` is a copy.
+- **A spread copies.** `{ ...p, x: 1n }` copies p's fields at its place in the literal, as `field: p.field` entries
+  would ([structs](language-types.md#spreads-in-struct-literals)). A field holding a struct, list or data enum must
+  be given after the spread (`pos: { ...p.pos }`): JavaScript would share that nested object between the two values,
+  which TypeSOL, copying, could not.
 - **A reference cannot outlive what it names.** Replacing the referenced place (`book.bids.set(i, …)`, `pop()`,
   `clear()`, `acct.p = …`) while the reference is still used afterwards is a compile error, because JavaScript would
   keep the old object: `"q" still refers to a.home; replacing it here would change what "q" reads (in JS it keeps the
@@ -192,8 +229,36 @@ export function tally(book: Mut<Book>, extra: Vec<u64>, n: u64): void {
 - `for (const f of [dbl, inc])` runs a list of named functions in turn ([functions](#arrow-functions-and-closures)).
 - `while`, `do … while`, `break` and `continue`. Inside a `switch`, `break` leaves the switch and `continue` the
   enclosing loop, as in JavaScript.
-- Labels (`outer: for …`) and `for … in` are refused.
+- A label names a loop or a block: `break outer` leaves the labeled statement, `continue outer` goes on with the
+  labeled loop's next pass (a `for` runs its update first), from any depth, as in JavaScript. A label on another
+  statement (`done: if (…)`) is refused, and so is a second label on one statement. A `loadAccountMut` view held by a
+  loop the jump leaves is dropped, as at the end of that loop's pass; a plain `break` drops its loop's views too, so
+  the accounts can be loaded again after the loop, and so does a `return` from a helper or a closure for every loop it
+  leaves.
+- `for … in` is refused.
 - There is no iteration limit: loops are bounded by the transaction's compute budget.
+
+```ts
+import { type u64 } from "typesol";
+
+export function firstPair(n: u64, target: u64): u64 {
+  let found = 0n;
+  search: for (let i = 0n; i < n; i++) {
+    for (let j = i + 1n; j < n; j++) {
+      if (j % 3n === 0n) continue search; // next i
+      if (i + j === target) {
+        found = i * 1000n + j;
+        break search; // leaves both loops
+      }
+    }
+  }
+  done: {
+    if (found !== 0n) break done;
+    found = 1n;
+  }
+  return found;
+}
+```
 - Remaining accounts are iterated by index: `for (let i = 0n; i < rest.length; i++) rest.get(i)`.
 
 ## switch
@@ -353,7 +418,11 @@ while passing large values by pointer:
 clang inlines most helpers into their callers, so their locals share the caller's 4 KiB stack frame (on SBPF v1 and v2,
 a frame of at most 32,767 bytes, with 256 KiB for all the frames of a call path).
 `/** @noinline */` on a helper keeps it a function of its own with its own frame (a few CU per call), for work with
-large locals of its own (Phoenix's order ids, built after its event recorder's last CPI):
+large locals of its own (Phoenix's order ids, built after its event recorder's last CPI). A program that does not fit
+the stack without it is laid out by the build itself, which keeps helpers out of line as needed
+([Memory](language-basics.md#memory-stack-and-heap)), so `@noinline` is for compute units (a rarely taken path kept out
+of its caller) and for explicit control. `/** @inline */` on a helper keeps the build from doing that to it (clang may
+still keep it out of line on its own); a helper is not both.
 
 ```ts
 import { type Mut, type u64, fixedArray } from "typesol";
@@ -568,15 +637,17 @@ may gain a hint line.
 | reassigning a parameter | `n = 3n;` | "n" is const or an argument and cannot be reassigned |
 | writing an argument | `p.x = 3n;` (`p: Point` argument) | instruction arguments are read-only; copy the value into a local first |
 | `for … in` | `for (const k in b) {}` | for … in is not supported: use for (init; cond; step), for (const x of list), while or do … while |
-| labels | `outer: for (…) { break outer; }` | LabeledStatement is not supported in TypeSOL |
+| a label on another statement | `done: if (n > 1n) { break done; }` | a label goes on a loop or a block: done: for (…) { … } (break / continue done) or done: { … } (break done) |
+| `\|\|=` / `&&=` on a non-boolean | `b.value \|\|= n;` | \|\|= works on booleans; on u64 JavaScript would test for 0n: write if (…) b.value = … |
+| `??=` on a non-Option | `b.value ??= n;` | ??= needs an Option on the left (u64 is never null): write b.value = … |
 | truthiness | `if (n) log("x");` | expected boolean, got u64 |
 | indexing with `[ ]` | `b.value = b.xs[0];` | indexing with [ ] is not supported: use .get(i) and .set(i, value), with i a bigint (0n) |
 | array literals as values | `const a = [1n, 2n];` | arrays are only allowed inline as seeds/CPI lists; declare local arrays with fixedArray<T, N>(fill) |
-| untyped object literals, spread | `const o = { a: 1n };` | an object literal needs a struct type here: give it one (const p: Point = { … }), … |
-| `new` | `const m = new Map<u64, u64>();` | this syntax (NewExpression) is not supported in TypeSOL expressions |
+| untyped object literals | `const o = { a: 1n };` | an object literal needs a struct type here: give it one (const p: Point = { … }), … |
+| `new` | `const m = new Map<u64, u64>();` | new is not supported: a program has no Map or Set; keep entries in a FixedVec<T, N> of structs (or a FixedArray), or one account per key (a PDA) |
 | `typeof` | `const t = typeof n;` | typeof is not supported at run time: the types are known when the program compiles |
 | `delete` | `const k = delete b.value;` | The operand of a 'delete' operator must be optional. (TypeScript; on an operand TypeScript accepts: delete is not supported: account fields always exist; set the value instead) |
-| `void` | `const v = void n;` | this syntax (VoidExpression) is not supported in TypeSOL expressions |
+| `void` | `const v = void n;` | void is not supported: call the function as a statement (its result is then unused) |
 | `instanceof` | `if (b instanceof Object) {}` | operator instanceof is not supported |
 | `in` | `if ("value" in b) {}` | operator in is not supported |
 | the comma operator | `y = (b.value = 1n, 2n);` | operator , is not supported |
@@ -589,7 +660,15 @@ may gain a hint line.
 | optional fields | `export interface O { v?: u64 }` | optional fields are not supported; use v: Option<T> (null for none) |
 | methods in interfaces | `export interface G { v(): u64 }` | structs may only contain plain fields |
 | enum initializers | `export enum E { A = 1, B = 2 }` | value enum members are numbered 0, 1, 2… in order; leave out initializers |
-| nested `function` declarations | `function inner(x: u64): u64 { return x; }` (in a body) | FunctionDeclaration is not supported in TypeSOL |
+| nested `function` declarations | `function inner(x: u64): u64 { return x; }` (in a body) | function declarations inside a function are not supported: write const inner = (…): T => { … } (a closure), or declare inner at the top level |
+| a function called where it is written | `b.value = ((v: u64): u64 => v)(n);` | a function called where it is written is not supported: bind it first (const f = (…) => …) and call f(…) |
+| `++` / `--` / `+=` as a value | `const y = m++;` | m++ is a statement in TypeSOL, not a value: read m into a const first, then write m++; on its own line |
+| union types | `export function f(x: u64 \| boolean): void {}` | union types (u64 \| boolean) are not supported: a value has one type; use a data enum (…) for a value of several shapes |
+| literal types | `type Side = "bid" \| "ask";` | a union of literal types ("bid" \| "ask") is not supported: use an enum (export enum Side { … }) for named choices, or the integer type itself |
+| intersection types | `export type B = Box & { n: u64 };` | intersection types (Box & { n: u64 }) are not supported: declare an interface that extends the named structs and adds the other fields (…) |
+| `Readonly`, `Pick`, `keyof`, `typeof` and other type operators | `function h(p: Readonly<Point>): u64 { … }` | Readonly<T> is not supported: write T itself (helper parameters are read-only already) |
+| a spread that would share a nested object | `const c: Line = { ...l, n };` (`l.a: Point`) | ...l would copy a, a Point: JavaScript shares that object between the two values, TypeSOL copies it; give a after the spread (a: { ...l.a } copies it in JavaScript too) |
+| a struct passed as its parent | `c.base = c.child;` (`Child extends Base`) | expected a Base: an object literal, another Base; a Child is not used as its parent Base (TypeSOL copies structs where JavaScript shares the object): … |
 | recursion | `function a(x: u64): u64 { return x === 0n ? 0n : a(x - 1n); }` | recursion is not supported: a -> a |
 | `declare function` | `declare function ext(x: u64): u64;` | declare function has no body to compile: a program calls only the helpers it defines and TypeSOL's built-ins (another program is called with a CPI) |
 | overload signatures | `function h(x: u64): u64;` (before `function h(x: u64): u64 { … }`) | overload signatures are not supported: write one function, with an Option<T> parameter for an argument that may be left out |

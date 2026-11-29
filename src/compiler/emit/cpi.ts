@@ -253,7 +253,11 @@ export abstract class CpiEmitter extends MetaplexEmitter {
     for (const p of obj.properties) {
       if (ts.isPropertyAssignment(p) && ts.isIdentifier(p.name)) given.set(p.name.text, p.initializer);
       else if (ts.isShorthandPropertyAssignment(p)) given.set(p.name.text, p.name);
-      else this.fail(p, "use plain `field: value` entries");
+      else
+        this.fail(
+          p,
+          ts.isSpreadAssignment(p) ? "spread (...) is not supported in emit<T>(…): write each field, field: value" : "use plain `field: value` entries",
+        );
     }
     for (const k of given.keys()) if (!s.fields.some((f) => f.name === k)) this.fail(obj, `${s.name} has no field "${k}"`);
     // In events an Option is Borsh (variable); in account data it is fixed. One struct cannot be both.
@@ -296,7 +300,13 @@ export abstract class CpiEmitter extends MetaplexEmitter {
         for (const p of e.properties) {
           if (ts.isPropertyAssignment(p) && ts.isIdentifier(p.name)) fields.set(p.name.text, p.initializer);
           else if (ts.isShorthandPropertyAssignment(p)) fields.set(p.name.text, p.name);
-          else this.fail(p, "use plain `field: value` entries");
+          else
+            this.fail(
+              p,
+              ts.isSpreadAssignment(p)
+                ? "spread (...) is not supported in an event's nested struct: write each field, field: value"
+                : "use plain `field: value` entries",
+            );
         }
         for (const k of fields.keys()) if (!sd.fields.some((x) => x.name === k)) this.fail(e, `${sd.name} has no field "${k}"`);
         for (const x of sd.fields) if (!fields.has(x.name)) this.fail(e, `missing field "${x.name}" of ${sd.name}`);

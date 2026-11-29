@@ -620,6 +620,128 @@ describe("helpers without a body", () => {
   });
 });
 
+describe("one message for each refused construct, naming it", () => {
+  // The whole list of messages: the first names the construct and what to write, and the uses that only follow from it
+  // (a call of a refused nested function, a read of a refused local) are not reported again.
+  const cases: [string, string, string[]][] = [
+    [
+      "a nested function declaration and its call",
+      `export function f(b: Mut<Box>, a: u64): void { function sq(x: u64): u64 { return x * x; } b.value = sq(a); }`,
+      ["function declarations inside a function are not supported: write const sq = (…): T => { … } (a closure), or declare sq at the top level"],
+    ],
+    [
+      "x++ as a value and the local it declares",
+      `export function f(b: Mut<Box>, a: u64): void { let i = a; const old = i++; b.value = old; }`,
+      ["i++ is a statement in TypeSOL, not a value: read i into a const first, then write i++; on its own line"],
+    ],
+    [
+      "an assignment as a value",
+      `export function f(b: Mut<Box>, a: u64): void { let x = a; const y = (x += 2n); b.value = y; }`,
+      ["an assignment (+=) is a statement in TypeSOL, not a value: write x += …; on its own line, then read x"],
+    ],
+    [
+      "let on a struct, and the statements using it",
+      `interface P { x: u64; y: u64 }\nexport function f(b: Mut<Box>, a: u64): void { let q: P = { x: a, y: 2n }; q = { x: q.y, y: q.x }; b.value = q.x; }`,
+      ["let on a struct is not supported: bind it with const (its fields can still be updated, q.field = …); to replace it whole, assign each field"],
+    ],
+    [
+      "satisfies on an object literal",
+      `interface P { x: u64; y: u64 }\nexport function f(b: Mut<Box>, a: u64): void { const q = { x: a, y: 1n } satisfies P; b.value = q.x; }`,
+      ["satisfies P is not supported here: annotate the binding instead (const q: P = …)"],
+    ],
+    [
+      "void",
+      `export function f(b: Mut<Box>): void { void require(b.value > 0n, "x"); }`,
+      ["void is not supported: call the function as a statement (its result is then unused)"],
+    ],
+    [
+      "debugger",
+      `export function f(b: Mut<Box>): void { debugger; }`,
+      ["debugger is not supported: a program runs on chain, with no debugger; log values with log(…)"],
+    ],
+    [
+      "an instruction called by another",
+      `export function g(a: u64): u64 { return a; }\nexport function f(b: Mut<Box>, a: u64): void { b.value = g(a); }`,
+      ["g is an instruction: one instruction cannot call another; move the shared code into a helper (a function that is not exported) and call it from both"],
+    ],
+    [
+      "a function called where it is written",
+      `export function f(b: Mut<Box>, a: u64): void { b.value = ((x: u64): u64 => x + 1n)(a); }`,
+      ["a function called where it is written is not supported: bind it first (const f = (…) => …) and call f(…)"],
+    ],
+    ["this", `interface P { x: u64; y: u64 }\nfunction g(this: P): u64 { return this.x; }\nexport function f(b: Mut<Box>): void { b.value = 1n; }`, []],
+    [
+      "for … of over a string",
+      `export function f(b: Mut<Box>, t: string): void { for (const c of t) b.value += 1n; }`,
+      ["for … of over a string is not supported: a program handles text as UTF-8 bytes (byteLength(s) gives their count)"],
+    ],
+    [
+      "new Map",
+      `export function f(b: Mut<Box>): void { const m = new Map<u64, u64>(); b.value = 1n; }`,
+      ["new is not supported: a program has no Map or Set; keep entries in a FixedVec<T, N> of structs (or a FixedArray), or one account per key (a PDA)"],
+    ],
+    [
+      "a list spread and the local it declares",
+      `import { type FixedVec, fixedVec } from "typesol";\nexport function f(b: Mut<Box>, a: u64): void { const xs: FixedVec<u64, 4> = fixedVec([a, 1n]); const ys: FixedVec<u64, 8> = fixedVec([...xs, 3n]); b.value = ys.length; }`,
+      ["spread (...) in a list literal is not supported: list the elements one by one, or add a whole list with pushAll(…)"],
+    ],
+    [
+      "Readonly<T>",
+      `interface P { x: u64; y: u64 }\nfunction g(p: Readonly<P>): u64 { return p.x; }\nexport function f(b: Mut<Box>): void { b.value = g({ x: 1n, y: 2n }); }`,
+      ["Readonly<T> is not supported: write T itself (helper parameters are read-only already)"],
+    ],
+    [
+      "keyof",
+      `interface P { x: u64; y: u64 }\nfunction g(p: P, k: keyof P): u64 { return p.x; }\nexport function f(b: Mut<Box>): void { b.value = g({ x: 1n, y: 2n }, "x"); }`,
+      ["keyof types are not supported: a program picks a field in code; use an enum for the choice (switch on it to read the field)"],
+    ],
+    [
+      "an indexed access type",
+      `interface P { x: u64; y: u64 }\ntype C = P["x"];\nexport function f(b: Mut<Box>, a: C): void { b.value = a; }`,
+      ['indexed access types (P["x"]) are not supported: write the field\'s type itself'],
+    ],
+    [
+      "typeof in a type",
+      `const L: u64 = 5n;\nfunction g(x: typeof L): u64 { return x; }\nexport function f(b: Mut<Box>, a: u64): void { b.value = g(a); }`,
+      ["typeof in a type (typeof L) is not supported: write the type itself"],
+    ],
+    [
+      "a literal type",
+      `function g(x: 1n | 2n): u64 { return x; }\nexport function f(b: Mut<Box>): void { b.value = g(2n); }`,
+      ["a union of literal types (1n | 2n) is not supported: use an enum for named choices, or the integer type itself"],
+    ],
+    [
+      "a type predicate",
+      `export type A = { kind: "D"; n: u64 } | { kind: "P" };\nfunction isD(a: A): a is { kind: "D"; n: u64 } { return a.kind === "D"; }\nexport function f(b: Mut<Box>, a: A): void { if (isD(a)) b.value = a.n; }`,
+      ["type predicates (x is T) are not supported: return a boolean, and test the data enum's kind where you use it"],
+    ],
+    [
+      "a function-typed field and its uses",
+      `interface Ops { g: (x: u64) => u64 }\nfunction use(o: Ops, x: u64): u64 { return o.g(x); }\nexport function f(b: Mut<Box>, a: u64): void { b.value = a; }`,
+      ["a function type is only a helper parameter's type (f: (x: u64) => u64): structs, results and arguments hold data"],
+    ],
+    ["a re-export", `export * from "./elsewhere";\nexport function f(b: Mut<Box>): void { b.value = 1n; }`, []],
+    [
+      "an export list",
+      `function g(b: Mut<Box>): void { b.value = 1n; }\nexport { g };`,
+      ["export lists (export { a, b }) are not supported: write export on each declaration (export function a(…))"],
+    ],
+    ["an empty statement compiles", `export function f(b: Mut<Box>): void { ; b.value = 1n; }`, []],
+    [
+      "a data enum chosen by a ternary compiles",
+      `export type A = { kind: "D"; n: u64 } | { kind: "P" };\nfunction amt(a: A): u64 { return a.kind === "D" ? a.n : 0n; }\nexport function f(b: Mut<Box>, x: u64): void { const a: A = x > 5n ? { kind: "D", n: x } : { kind: "P" }; b.value = amt(a); }`,
+      [],
+    ],
+  ];
+  for (const [what, body, expected] of cases)
+    it(what, () => {
+      const errs = errorsFor(body, `one-${what.replace(/\W+/g, "-")}`);
+      if (what === "this") expect(errs[0]).toMatch(/^there is no this in TypeSOL|'this' implicitly/);
+      else if (what === "a re-export") expect(errs.join("\n")).toMatch(/cannot find "\.\/elsewhere"|re-exports/);
+      else expect(errs).toEqual(expected);
+    });
+});
+
 describe("hints for newcomers", () => {
   // TypeScript's own advice (install @types/node, add the dom library, return a Promise) points the wrong way in a
   // program; the compiler adds what to write instead, and keeps TypeScript's message.

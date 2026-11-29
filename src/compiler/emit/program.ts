@@ -98,6 +98,10 @@ export function emitProgram(analysis: Analysis, opts: EmitOptions = {}): string 
     );
   // `const NATIVE_ACCOUNT_WRITES = true`: loadRawMut / storeBorsh / BigVec writes leave writability and aliasing to the
   // runtime, as a native program does (read by the emitter; nothing to define in C).
+  // `const STACK_AUTO = false`: a program that does not fit the stack fails to build instead of being laid out
+  // another way (read by the build, src/compiler/stack.ts; nothing to define in C).
+  const stackAuto = model.constants.get("STACK_AUTO");
+  if (stackAuto && typeof stackAuto.value !== "boolean") reporter.error(analysis.sourceFile, "STACK_AUTO must be true or false");
   const nativeWrites = model.constants.get("NATIVE_ACCOUNT_WRITES");
   if (nativeWrites && typeof nativeWrites.value !== "boolean") reporter.error(analysis.sourceFile, "NATIVE_ACCOUNT_WRITES must be true or false");
   // resizeAccount on a remaining account: the entrypoint records every account's size when the instruction starts.
@@ -195,7 +199,7 @@ export function emitProgram(analysis: Analysis, opts: EmitOptions = {}): string 
     if (typeof k.value === "object" && k.value !== null) out.push(`static const SolPubkey TSK_${k.name} = {${cBytes(k.value.pubkey)}};`);
   out.push(...emitBorshCodecs(model), ...emitNativeBorshCodecs(model));
   const helpers = [...model.helpers.values()];
-  for (const h of helpers) out.push(helperSignature(h) + ";");
+  for (const h of helpers) out.push(helperSignature(h, opts.stack?.noinline) + ";");
   if (helpers.length) out.push("");
   // RedBlackTree instances: after the helper prototypes (a comparator is a helper), before the code that uses them.
   out.push(...emitRbTrees(model));

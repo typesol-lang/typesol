@@ -363,6 +363,27 @@ holds at most 2 KiB, and a frame that overflows is a compile error that names it
 time and a few other values live on the heap ([heap values](language-types.md#heap-values)), which is never freed
 during an instruction.
 
+A program that does not fit the stack as written is laid out another way by the build before it gives up. It does
+nothing to a program that fits, which builds to the same bytes as before. In order, measuring with clang after each
+step, until the program fits:
+
+1. each statement of the function that does not fit, and of the helpers inlined into it, gets a C block of its own, so
+   clang can give the temporaries of different statements one slot (a struct literal's, a helper result's); nothing
+   else changes;
+2. helpers inlined into it are kept out of line, as if each were [`@noinline`](language-statements.md#inline-and-noinline),
+   largest frame first (about 10 compute units per call), except a helper that takes a function or is marked
+   `/** @inline */`; nothing else changes;
+3. in an instruction, its largest list and struct locals and the struct results of helpers it holds are kept on the
+   heap, as if each were [`@heap`](language-types.md#heap-values) (about 17 compute units each, and their bytes of
+   heap), as long as the instruction's heap locals together fit in the heap; never a local marked `/** @stack */`.
+
+Each step is printed as a note (`note: instruction f did not fit the stack (4864 bytes; SBPF v0 allows 4096); now 64
+bytes`, `note: helper settle() kept out of line, for instruction trade …`) and recorded in `<name>.build.json` as
+`stack.actions` ([cli.md](cli.md)). The steps depend only on the sources and clang's measurements, so a
+rebuild (`typesol verify`, `--docker`) takes the same ones and gives the same bytes. When none of them is enough, the
+build fails with the error it would have given, and a line saying what it tried. `const STACK_AUTO = false` in the
+program (or `typesol build --stack-auto off` for one build) turns this off: the program then fails to build instead.
+
 `const HEAP_SIZE_KIB = 64n` (32 to 256) lets the program use a bigger heap; the client must then add a ComputeBudget
 `requestHeapFrame` instruction with that size to the transaction.
 

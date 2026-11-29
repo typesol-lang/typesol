@@ -25,6 +25,8 @@ import {
   passedByPointer,
   type EmitOptions,
   type CpiProgram,
+  type HeapCandidate,
+  type StackPlan,
 } from "./shared.js";
 
 /**
@@ -84,6 +86,15 @@ export abstract class EmitterBase {
   protected readonly inlining = new Set<ts.Node>();
   /** Enclosing loops, innermost last; each has a `continue` label. */
   protected readonly loops: string[] = [];
+  /**
+   * Enclosing labeled statements (`outer: for …`, `done: { … }`), innermost last: the name, the `loops` depth its loop
+   * has (its `continue` label is `loops[depth]` while its body is emitted), the C label after it that `break name`
+   * jumps to, and whether a jump used that label.
+   */
+  protected readonly labels: { name: string; node: ts.LabeledStatement; depth: number; brk: string; loop: ts.IterationStatement | undefined; used: boolean }[] =
+    [];
+  /** The claim slots each loop body drops at its iteration's end (see iterationClaims), for a labeled jump out of it. */
+  protected readonly loopClaims = new Map<ts.Node, string[]>();
   /** loadAccountMut calls whose claim a loop drops at each iteration's end: the C variable that records it. */
   protected readonly claimSlots = new Map<ts.Node, string>();
   protected readonly ix: Instruction | undefined;
@@ -103,9 +114,17 @@ export abstract class EmitterBase {
    */
   protected panicAt: string | undefined;
   protected readonly profile: boolean;
+  /** The layout chosen for a program that does not fit the stack otherwise (empty: none). */
+  protected readonly stack: StackPlan;
+  /** This function's statements each get a C block of their own (StackPlan.scope; see statement()). */
+  protected readonly scopeTemps: boolean;
+  /** The blocks opened for scopeTemps, numbered within the function. */
+  protected scopeBlocks = 0;
 
   constructor(analysis: Analysis, target: Instruction | Helper, opts: EmitOptions = {}) {
     this.profile = !!opts.profile;
+    this.stack = opts.stack ?? {};
+    this.scopeTemps = !!this.stack.scope?.has("accounts" in target ? `ix_${target.name}` : `fn_${target.name}`);
     this.reporter = analysis.reporter;
     this.model = analysis.model;
     // Each function resolves `typesol` names through its own file's imports.
@@ -271,7 +290,7 @@ export abstract class EmitterBase {
         const t = probe.type as ScalarType;
         return t.kind === "pubkey" ? (t.hash ? { kind: "pubkey", hash: true } : { kind: "pubkey" }) : t;
       }
-      return this.fail(node, `cannot tell what ${tp} is from literal arguments; ${usage}`);
+      return this.fail(node, `cannot tell what ${tp} is from these arguments (literals, lists and functions do not say); ${usage}`);
     });
   }
 
@@ -281,6 +300,24 @@ export abstract class EmitterBase {
     // `*(&a_x->key)` reads the key in place: write it as `a_x->key`.
     s = s.replace(/\*\(&(\w+->(?:key|owner))\)/g, "$1");
     this.lines.push("  ".repeat(this.indent) + s);
+  }
+
+  /**
+   * A list or struct this instruction holds itself, which the build may keep on the heap to fit the stack: the key of
+   * `node` (a declaration or a helper call) and whether StackPlan.heap names it. Only in an instruction's own body (not
+   * in a closure or a helper expanded into it), and recorded among StackPlan.candidates when the build asks for them.
+   */
+  protected autoHeap(node: ts.Node, what: Omit<HeapCandidate, "key" | "fn" | "at">): boolean {
+    if (!this.ix || this.helper || node.flags & ts.NodeFlags.Synthesized || node.pos < 0) return false;
+    if (ts.findAncestor(node.parent, ts.isFunctionLike) !== this.ix.node) return false;
+    const key = `${node.getSourceFile().fileName}:${node.getStart()}`;
+    this.stack.candidates?.push({ key, fn: `ix_${this.ix.name}`, at: this.location(node), ...what });
+    return !what.stack && !what.heap && !!this.stack.heap?.has(key);
+  }
+
+  /** `/** @stack *\/` on a declaration (or its statement): never kept on the heap by the build. */
+  protected stackTagged(d: ts.VariableDeclaration): boolean {
+    return [d, d.parent?.parent].some((n) => n && ts.getJSDocTags(n).some((t) => t.tagName.text === "stack"));
   }
 
   /** `file.ts:line` of a node, for messages. */
@@ -402,6 +439,7 @@ export abstract class EmitterBase {
       scopes: this.scopes.length,
       indent: this.indent,
       loops: this.loops.length,
+      labels: this.labels.length,
       frames: this.inlineFrames.length,
       created: new Set(this.created),
       pendingInit: new Set(this.pendingInit),
@@ -419,6 +457,7 @@ export abstract class EmitterBase {
       this.scopes.length = saved.scopes;
       this.indent = saved.indent;
       this.loops.length = saved.loops;
+      this.labels.length = saved.labels;
       this.inlineFrames.length = saved.frames;
       for (const [set, from] of [
         [this.created, saved.created],

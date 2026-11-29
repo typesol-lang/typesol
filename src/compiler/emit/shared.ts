@@ -408,8 +408,11 @@ export const unreachableArg = (c: string, pubkey: boolean): boolean =>
       /^\(&\(\*arg_\w+\)(?:\.\w+)+\)$/.test(c)
     : /^\w+$/.test(c) || /^\(\*p_\w+\)$/.test(c) || /^\(\*arg_\w+\)(?:\.\w+)+$/.test(c);
 
-/** Helpers get the instruction's parameters (for CPIs and accounts), then their own, then the result slot. */
-export function helperSignature(h: Helper): string {
+/**
+ * Helpers get the instruction's parameters (for CPIs and accounts), then their own, then the result slot. `noinline`:
+ * the helpers (C names) the build keeps out of line to fit the stack, as if each were `@noinline`.
+ */
+export function helperSignature(h: Helper, noinline?: ReadonlySet<string>): string {
   const params = ["TsParams *params"];
   for (const p of h.params) {
     if (p.account) {
@@ -431,7 +434,43 @@ export function helperSignature(h: Helper): string {
   }
   if (h.returns)
     params.push(h.returns.kind === "struct" ? `TSS_${h.returns.name} *ret` : h.returns.kind === "string" ? `TS_Str *ret` : `${scalarC(h.returns)} *ret`);
-  return `${h.noinline ? "__attribute__((noinline)) " : ""}static uint64_t fn_${h.name}(${params.join(", ")})`;
+  return `${h.noinline || noinline?.has(`fn_${h.name}`) ? "__attribute__((noinline)) " : ""}static uint64_t fn_${h.name}(${params.join(", ")})`;
+}
+
+/**
+ * How a build that would not fit the stack lays the program out instead (src/compiler/stack.ts). Empty, it changes
+ * nothing: the C is what the program builds to without it.
+ */
+export interface StackPlan {
+  /** C functions (`ix_<name>`, `fn_<name>`) whose statements each get a C block of their own, so clang can share their temporaries' slots. */
+  scope?: ReadonlySet<string>;
+  /** Helpers (`fn_<name>`) kept out of line, as if each were `@noinline`. */
+  noinline?: ReadonlySet<string>;
+  /** Instruction locals (HeapCandidate.key) kept on the heap, as if each were `@heap`. */
+  heap?: ReadonlySet<string>;
+  /** When given, the emitter adds every instruction local that could be kept on the heap. */
+  candidates?: HeapCandidate[];
+}
+
+/**
+ * A list or struct an instruction holds itself (declared in its own body, not in a closure or a helper expanded into
+ * it): a local declared with its type (`const q: Big = h.b`), or the result of a helper returning a struct.
+ */
+export interface HeapCandidate {
+  /** The declaration (or the helper call) in its file: `<file path>:<offset>`. */
+  key: string;
+  /** The instruction's C function (`ix_<name>`). */
+  fn: string;
+  /** What it is, for notes: "`q`", "the result of combine()". */
+  name: string;
+  /** Its C name in the generated C (`l_q_3`, `t5`), to find which C function holds it. */
+  c: string;
+  /** `file.ts:line`. */
+  at: string;
+  bytes: number;
+  /** `/** @stack *\/`: never moved. `/** @heap *\/`: on the heap already. */
+  stack?: boolean;
+  heap?: boolean;
 }
 
 export interface EmitOptions {
@@ -439,6 +478,8 @@ export interface EmitOptions {
   profile?: boolean;
   /** Source text by absolute path (an editor's unsaved buffers), read instead of the files on disk. */
   files?: ReadonlyMap<string, string>;
+  /** The layout of a program that does not fit the stack otherwise (see StackPlan). */
+  stack?: StackPlan;
 }
 
 /** C type of a growable Vec stored after the first one of struct `s`: `{ uint32_t len; T items[]; }`. */
