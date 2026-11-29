@@ -22,6 +22,7 @@ import {
   cBytes,
   cString,
   optC,
+  fixedVecC,
   fieldC,
   storageDecl,
   helperSignature,
@@ -36,6 +37,42 @@ import { settleScopes } from "./outline.js";
  * argument decoding), the body, and the epilogue.
  */
 export class FunctionEmitter extends StatementEmitter {
+  /** The C types of the program's structs and data enums with no pointer field (settleScopes). */
+  private pointerFreeStructs(): Set<string> {
+    const seen = new Map<string, boolean>();
+    const free = (t: FieldType): boolean => {
+      switch (t.kind) {
+        case "string":
+          return false;
+        case "array":
+          return free(t.elem);
+        case "option":
+          return free(t.inner as FieldType);
+        case "vec":
+          return !t.heap && free(t.elem);
+        case "struct":
+        case "dataEnum": {
+          const key = `${t.kind}:${t.name}`;
+          if (!seen.has(key)) {
+            seen.set(key, false); // a cycle has no C layout anyway
+            const fields = t.kind === "struct" ? this.model.structs.get(t.name)?.fields : this.model.dataEnums.get(t.name)?.variants.flatMap((v) => v.fields);
+            seen.set(key, !!fields && fields.every((f) => free(f.type)));
+          }
+          return seen.get(key)!;
+        }
+        default:
+          return true;
+      }
+    };
+    const out = new Set<string>();
+    for (const s of this.model.structs.values()) if (s.size !== undefined && free({ kind: "struct", name: s.name })) out.add(`TSS_${s.name}`);
+    for (const e of this.model.dataEnums.values()) if (free({ kind: "dataEnum", name: e.name })) out.add(`TSE_${e.name}`);
+    for (const inner of this.model.options.values()) if (free({ kind: "option", inner })) out.add(optC(inner));
+    for (const cap of this.model.fstrings) out.add(`TS_FStr${cap}`);
+    for (const t of this.model.localVecs.values()) if (t.cap !== undefined && free(t)) out.add(fixedVecC(t));
+    return out;
+  }
+
   emitHelper(): string {
     const h = this.helper!;
     this.scopes = [new Map()];
@@ -49,7 +86,7 @@ export class FunctionEmitter extends StatementEmitter {
     // A helper with a result must return one; falling off the end would leave it unset.
     const end = h.returns ? `  TS_FAIL(TS_ERR_NO_RETURN, "TypeSOL: ${h.display} ended without returning a value");` : `  return SUCCESS;`;
     const text = [...this.outlinedLoops, `${helperSignature(h, this.stack.noinline)} {`, ...this.hoisted, ...this.lines, end, `}`].join("\n");
-    return this.scopeTemps ? settleScopes(text) : text;
+    return this.scopeTemps ? settleScopes(text, this.pointerFreeStructs()) : text;
   }
 
   emitInstruction(): string {
@@ -533,7 +570,7 @@ export class FunctionEmitter extends StatementEmitter {
     const clock = this.hoisted.filter((l) => l.includes("ts_clk_ok"));
     const hoisted = this.hoisted.filter((l) => !clock.includes(l));
     const text = [...this.outlinedLoops, head[0]!, ...clock, ...head.slice(1), ...hoisted, ...this.lines, ...end, `}`].join("\n");
-    return this.scopeTemps ? settleScopes(text) : text;
+    return this.scopeTemps ? settleScopes(text, this.pointerFreeStructs()) : text;
   }
 
   /**

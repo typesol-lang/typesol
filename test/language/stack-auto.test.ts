@@ -13,7 +13,7 @@ import { FailedTransactionMetadata, LiteSVM, type TransactionMetadata } from "li
 import { describe, expect, it } from "vitest";
 import { type BuildResult, type StackAction, build } from "../../src/compiler/index.js";
 import { settleScopes } from "../../src/compiler/emit/outline.js";
-import { BN, type Deployed, acct, expectOk, fundedSigner, ix, send } from "../harness.js";
+import { BN, type Deployed, SYSTEM_PROGRAM, acct, expectOk, fundedSigner, ix, pda, send } from "../harness.js";
 
 const ADDRESS = "11111111111111111111111111111112";
 const FRAMES = fileURLToPath(new URL("../fixtures/frames.ts", import.meta.url));
@@ -102,6 +102,85 @@ describe("temporaries in blocks of their own", () => {
     const data = acct(d.svm, h).data.subarray(8);
     const mid = (fill: bigint, tag: bigint) => [...Array(180).fill(fill), tag];
     expect(readU64s(data, 0, 3 * 181)).toEqual([...mid(41n, 41n), ...mid(42n, 41n), ...mid(43n, 82n)]);
+  });
+});
+
+// e2: e1's three struct literals, with values that hold pointers between them: a string built in one statement and
+// logged in a later one, a seed list two CPIs sign with, a CPI whose account list spreads the remaining accounts, a
+// list pushed to in three statements, a helper's struct result and a function argument. The build puts the
+// statements in blocks of their own; it must compute what the same source does where nothing is moved (SBPF v1).
+const E2 = `import { type AccountInfo, type FixedArray, type FixedVec, type Mut, type Signer, type SystemProgram, type u8, type u32, fixedArray, fixedVec, invoke, log, remainingAccounts, signer, u64, writable, writableSigner } from "typesol";
+export interface Mid { xs: FixedArray<u64, 180>; tag: u64 }
+export interface Holder { a: Mid; b: Mid; c: Mid; total: u64 }
+function combine(x: Mid, y: Mid): Mid {
+  const r: Mid = { xs: fixedArray<u64, 180>(x.tag + y.tag), tag: x.tag + 1n };
+  return r;
+}
+function apply(g: (v: u64) => u64, v: u64): u64 {
+  return g(v) + 1n;
+}
+export function f(owner: Signer, h: Mut<Holder>, vault: Mut<AccountInfo>, to: Mut<AccountInfo>, sys: SystemProgram, bump: u8, n: u64): void {
+  const seeds = signer(["sol", owner.key, bump]);
+  const tag: u32 = 2n;
+  let s = "start";
+  const xs: FixedVec<u64, 8> = fixedVec([]);
+  h.a = { xs: fixedArray<u64, 180>(n), tag: n };
+  s = \`n=\${n} a=\${h.a.tag}\`;
+  xs.push(n * 2n);
+  h.b = { xs: fixedArray<u64, 180>(n + 1n), tag: n + 5n };
+  sys.transfer(vault, to, n, seeds);
+  s += \` b=\${h.b.tag}\`;
+  h.c = combine(h.a, h.b);
+  invoke(sys, [writableSigner(vault), ...writable(remainingAccounts())], [tag, n + 1n], [seeds]);
+  xs.push(h.c.tag);
+  xs.push(apply((v) => v * 3n, h.c.xs.get(179n)));
+  log(s);
+  h.total = xs.get(0n) + xs.get(1n) + xs.get(2n);
+}
+`;
+
+describe("blocks whose values hold pointers", () => {
+  it("e2: a string, a seed list, a CPI's account list, a list, a struct result and a closure across statements", async () => {
+    const p = program("e2", E2);
+    const r = p.build();
+    expect(kinds(r)).toContain("scope");
+    const ref = p.build({ sbpf: "v1" });
+    expect(ref.stack).toBeUndefined();
+    const run = async (res: BuildResult, n: bigint) => {
+      const d = await load(res);
+      const owner = await fundedSigner(d.svm, 5n);
+      const [vault, bump] = await pda(d.programId, ["sol", owner.address]);
+      d.svm.airdrop(vault, lamports(1_000_000_000n));
+      const to = (await generateKeyPairSigner()).address;
+      const rest = (await generateKeyPairSigner()).address;
+      const h = await account(d, "Holder", Buffer.alloc(3 * 1448 + 8, 0xee));
+      const res_ = expectOk(
+        await send(d.svm, owner, [
+          ix(d, "f", { bump, n: new BN(n.toString()) }, [
+            { address: owner.address, signer: owner },
+            { address: h, writable: true },
+            { address: vault, writable: true },
+            { address: to, writable: true },
+            { address: SYSTEM_PROGRAM },
+            { address: rest, writable: true },
+          ]),
+        ]),
+      );
+      return {
+        holder: Buffer.from(acct(d.svm, h).data),
+        lamports: [acct(d.svm, to).lamports, acct(d.svm, rest).lamports],
+        logs: res_.logs().filter((l) => l.startsWith("Program log:")),
+      };
+    };
+    for (const n of [1_000_000n, 7_777_777n]) {
+      const got = await run(r, n);
+      expect(got).toEqual(await run(ref, n));
+      expect(got.logs).toEqual([`Program log: n=${n} a=${n} b=${n + 5n}`]);
+      expect(got.lamports).toEqual([n, n + 1n]);
+      // c = combine(a, b): every element a.tag + b.tag, tag a.tag + 1; total = 2n + (n + 1) + (3 (2n + 5) + 1).
+      expect(readU64s(got.holder, 8 + 2 * 1448, 181)).toEqual([...Array(180).fill(2n * n + 5n), n + 1n]);
+      expect(readU64s(got.holder, 8 + 3 * 1448, 1)).toEqual([2n * n + (n + 1n) + 3n * (2n * n + 5n) + 1n]);
+    }
   });
 });
 
@@ -496,6 +575,83 @@ describe("what the layout leaves alone", () => {
     expect(settleScopes(fn(open(2), "    TSS_Mid st1;", "    st1.tag = 2;", "    TS_MEMCPY(&d_h->a, &st1, sizeof(st1));", close(2)))).toContain(
       "  {\n    TSS_Mid st1;",
     );
+  });
+
+  it("takes the braces away when an address of the block's storage can outlive it without an assignment", () => {
+    // A function with variables of every kind declared outside the block, and one block; whether its braces stay.
+    const kept = (body: string[], pointerFree: string[] = []) => {
+      const c = [
+        "static uint64_t ix_f(TsParams *params, TSS_Holder *d_h, uint64_t *ret) {",
+        "  uint64_t keep = 0;",
+        "  uint8_t *p = NULL;",
+        '  TS_Str l_s = ts_str((const uint8_t *)"x", 1);',
+        "  TS_Str l_arr[2];",
+        "  TsIx l_ix;",
+        "  /*ts_scope_1{*/ {",
+        ...body.map((l) => `    ${l}`),
+        "  /*ts_scope_1}*/ }",
+        "  keep += l_s.len + p[0];",
+        "  return SUCCESS;",
+        "}",
+      ].join("\n");
+      const out = settleScopes(c, new Set(pointerFree));
+      expect(out).not.toContain("ts_scope_");
+      return out.includes("\n  {\n");
+    };
+    // An address handed to a function that may keep it: through an out-parameter, into a longer-lived object, or
+    // through a function pointer.
+    expect(kept(["uint8_t buf[8];", "ts_keep(&p, buf, 8);"])).toBe(false);
+    expect(kept(["uint64_t v = 1;", "ts_view(&l_s, (const uint8_t *)&v, 8);"])).toBe(false);
+    expect(kept(["TSS_Mid st0;", "ts_keep(&l_s, st0.xs);"])).toBe(false);
+    expect(kept(["uint64_t v = 1;", "l_ix.fn(&v);"])).toBe(false);
+    expect(kept(["uint8_t buf[8];", "ts_keep(ts_str(buf, 8));"])).toBe(false);
+    // Assignments through a pointer, a cast, an index or a field, to an outside variable.
+    expect(kept(["uint8_t buf[8];", "TS_Str *q = &l_s;", "q->ptr = buf;"])).toBe(false);
+    expect(kept(["uint8_t buf[8];", "TS_Str *q = &l_s;", "(*q).ptr = buf;"])).toBe(false);
+    expect(kept(["uint8_t buf[8];", "*(uint8_t **)&l_s = buf;"])).toBe(false);
+    expect(kept(["uint8_t buf[8];", "l_arr[1] = ts_str(buf, 8);"])).toBe(false);
+    expect(kept(["uint8_t buf[8];", "l_s = (TS_Str){buf, 8};"])).toBe(false);
+    expect(kept(["uint8_t buf[8];", "if (keep) p = buf + 1;"])).toBe(false);
+    // A local of the block that holds an address of it, copied out whole or byte by byte.
+    expect(kept(["uint8_t buf[8];", "TS_Str own;", "own.ptr = buf;", "own.len = 8;", "TS_MEMCPY(&l_s, &own, sizeof(own));"])).toBe(false);
+    expect(kept(["uint8_t buf[8];", "TS_Str own = {buf, 8};", "TS_Str own2 = own;", "l_arr[0] = own2;"])).toBe(false);
+    expect(kept(["TS_Str a;", "TS_Str b;", "a.ptr = (const uint8_t *)&b;", "TS_Str *q = &a;", "TS_COPY(&l_s, q, 16);"])).toBe(false);
+    // An address in a CPI's meta list (which may be heap scratch), and a declaration of C's own types.
+    expect(kept(["SolPubkey k;", "TS_METAS(m, {&k, true, false});", "ts_invoke(params, NULL, NULL, 0);"])).toBe(false);
+    expect(kept(["int k = 0;", "p = (uint8_t *)&k;"])).toBe(false);
+    expect(kept(["unsigned char b[4];", "p = b;"])).toBe(false);
+    // A decaying array field stored where a pointer may be, unless the place is a part of a struct with no pointer.
+    expect(kept(["TSS_Mid st0;", "st0.tag = 1;", "d_h->a.tag = st0.tag;"])).toBe(false);
+    expect(kept(["TSS_Mid st0;", "st0.tag = 1;", "d_h->a.tag = st0.tag;"], ["TSS_Holder"])).toBe(true);
+    expect(kept(["TSS_Mid st0;", "st0.tag = 1;", "*ret = st0.tag;"])).toBe(true);
+
+    // Kept: runtime functions that keep nothing of their arguments, the program's helpers, copies of values.
+    expect(
+      kept([
+        "TS_Str num0;",
+        "TS_TRY(ts_str_u64(keep, false, &num0));",
+        'TS_Str parts1[2] = {ts_str((const uint8_t *)"n=", 2), num0};',
+        "TS_Str tpl2;",
+        "TS_TRY(ts_str_join(parts1, 2, &tpl2));",
+        "TS_TRY(ts_str_append_parts(&l_s, parts1, 2));",
+        "sol_log_((const char *)tpl2.ptr, tpl2.len);",
+      ]),
+    ).toBe(true);
+    expect(
+      kept([
+        "uint8_t data0[9] = {3};",
+        "ts_memcpy(data0 + 1, &keep, 8);",
+        "uint8_t seed1 = 7;",
+        'SolSignerSeed seeds2[2] = {{(const uint8_t *)"v", 1}, {&seed1, 1}};',
+        "SolAccountMeta metas3[1] = {{&a_x->key, true, false}};",
+        "SolInstruction cpi4 = {&a_p->key, metas3, 1, data0, sizeof(data0)};",
+        "SolSignerSeeds signer5 = {seeds2, 2};",
+        "TS_TRY(ts_invoke(params, &cpi4, &signer5, 1));",
+      ]),
+    ).toBe(true);
+    expect(kept(["TSS_Mid st0;", "st0.tag = 2;", "uint64_t t1;", "TS_TRY(fn_sum(params, &st0, &t1));", "keep = t1;"])).toBe(true);
+    expect(kept(["TSS_Mid st0;", "st0.tag = 2;", "TS_MEMCPY(&d_h->a, &st0, sizeof(st0));", "l_s = ts_str(p, 1);"])).toBe(true);
+    expect(kept(["uint8_t *heap0;", "TS_TRY(ts_alloc(8, &heap0));", "heap0[0] = 1;", "keep = heap0[0];"])).toBe(true);
   });
 
   it("still refuses a v1 call path over 256 KiB of helpers' own frames, saying what it tried", () => {
