@@ -49,6 +49,7 @@ import {
   vecLenCheck,
   passedByPointer,
   unreachableArg,
+  fitSuffix,
   type Closure,
   type Local,
 } from "./shared.js";
@@ -279,7 +280,7 @@ export abstract class CallEmitter extends ExpressionEmitter {
         const b = this.tmp("bump");
         this.line(`uint8_t ${b} = ${bump.c};`);
         this.line(`${seeds.name}[${seeds.count}] = (SolSignerSeed){&${b}, 1};`);
-        this.line(`TS_TRY(ts_require_pda(a_${a.name}, ${seeds.name}, ${seeds.count + 1}, params->program_id));`);
+        this.line(`TS_TRY(ts_require_pda${fitSuffix(seeds)}(a_${a.name}, ${seeds.name}, ${seeds.count + 1}, params->program_id));`);
         return undefined;
       }
       case "close": {
@@ -668,7 +669,7 @@ export abstract class CallEmitter extends ExpressionEmitter {
         const b = this.tmp("bump");
         this.line(`SolPubkey ${t}; uint8_t ${b};`);
         this.line(
-          `if (ts_find_pda(${seeds.name}, ${seeds.count}, ${program.c}, &${t}, &${b}) != SUCCESS) TS_FAIL(TS_ERR_SEEDS, "TypeSOL: no program address for these seeds");`,
+          `if (ts_find_pda${fitSuffix(seeds)}(${seeds.name}, ${seeds.count}, ${program.c}, &${t}, &${b}) != SUCCESS) TS_FAIL(TS_ERR_SEEDS, "TypeSOL: no program address for these seeds");`,
         );
         return { c: `((uint64_t)${b})`, type: { kind: "int", name: "u8" } };
       }
@@ -701,7 +702,7 @@ export abstract class CallEmitter extends ExpressionEmitter {
         const t = this.tmp("cpa");
         this.model.options.set("pubkey", PUBKEY);
         this.line(`${optC(PUBKEY)} ${t};`);
-        this.line(`${t}.some = ts_create_pda_address(${seeds.name}, ${seeds.count}, ${program.c}, &${t}.v) == SUCCESS;`);
+        this.line(`${t}.some = ts_create_pda_address${fitSuffix(seeds)}(${seeds.name}, ${seeds.count}, ${program.c}, &${t}.v) == SUCCESS;`);
         return { c: t, type: { kind: "option", inner: PUBKEY } };
       }
       case "logBase64": {
@@ -730,7 +731,7 @@ export abstract class CallEmitter extends ExpressionEmitter {
         const b = this.tmp("bump");
         this.line(`SolPubkey ${t}; uint8_t ${b};`);
         this.line(
-          `if (ts_find_pda(${seeds.name}, ${seeds.count}, ${program.c}, &${t}, &${b}) != SUCCESS) TS_FAIL(TS_ERR_SEEDS, "TypeSOL: no program address for these seeds");`,
+          `if (ts_find_pda${fitSuffix(seeds)}(${seeds.name}, ${seeds.count}, ${program.c}, &${t}, &${b}) != SUCCESS) TS_FAIL(TS_ERR_SEEDS, "TypeSOL: no program address for these seeds");`,
         );
         return { c: `(&${t})`, type: PUBKEY };
       }

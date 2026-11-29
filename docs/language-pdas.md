@@ -56,7 +56,10 @@ A seed list is an array literal written where the seeds go. Each seed contribute
 A seed is at most 32 bytes (`a seed can be at most 32 bytes`, when its length is known at compile time). A `string`
 argument longer than that is only known at run time: `create`, `createIfNeeded`, `requirePda` and `Seeds<…>` then fail
 with 2006, as for any other address that is not the PDA; check `byteLength(s) <= 32n` first to fail with an error of
-your own. Solana takes at
+your own. A list whose every seed has a length known at compile time (keys, integers, enums, string literals and
+constants) cannot exceed the limits, so its derivation skips the run-time check of the seed lengths; a list with a
+`string` value keeps it, and so do the account-creating calls (`create`, `createIfNeeded`, `createPda` and the token
+creates) of any program that passes one of them such a list. Solana takes at
 most 16 seeds per address, the bump included. A list the derivation adds the bump to (`create`, `requirePda`,
 `findProgramAddress`) holds at most 15 entries (`at most 15 seeds: the bump the derivation adds makes 16, Solana's
 limit`); a list that ends with its bump (signer seeds, `createProgramAddress`) holds 16: 15 seeds and the bump (`at
@@ -135,7 +138,8 @@ export function locate(book: Mut<Book>, owner: Pubkey, start: u64): void {
 - `findProgramAddress(seeds, program)` is the canonical PDA of any program (Rust's
   `Pubkey::find_program_address(..).0`, e.g. a Bubblegum asset id), and `findProgramAddressBump(seeds, program)` its
   bump. `const [address, bump] = findProgramAddressWithBump(seeds, program)` gives both from one search (Rust's
-  `let (address, bump) = …`). Each search costs about 450 CU per bump tried.
+  `let (address, bump) = …`). Each search costs about 450 CU per bump tried, and tries 255 down to 1 as Solana's
+  does: bump 0 is never tried.
 - `createProgramAddress(seeds, program)` is `Pubkey::create_program_address`: the address for seeds that include the
   bump, or `null` when they give none.
 - `programId()` is this program's address.

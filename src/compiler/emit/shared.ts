@@ -28,6 +28,18 @@ export function accountLimit(model: Pick<ProgramModel, "constants">): number {
 }
 /** Solana's limit on the seeds of one address, the bump included (MAX_SEEDS of solana-pubkey; each seed at most 32 bytes). */
 export const MAX_SEEDS = 16;
+/**
+ * The runtime's derivation for a seed list the compiler proved within Solana's limits (`_fit`: no run-time check of
+ * the seed lengths and count, which cannot fail), or the checked one.
+ */
+export const fitSuffix = (seeds: { fit: boolean }): string => (seeds.fit ? "_fit" : "");
+/**
+ * Written after a call of an account-creating runtime helper (ts_create_pda, ts_create_owned, …) given a seed list
+ * the compiler could not prove within the limits: the program then keeps the run-time check in those helpers
+ * (program.ts defines TS_PDA_SEEDS_FIT only when no body has this mark).
+ */
+export const SEEDS_CHECKED_MARK = "/* seed lengths checked at run time */";
+export const seedsCheckedMark = (seeds: { fit: boolean }): string => (seeds.fit ? "" : ` ${SEEDS_CHECKED_MARK}`);
 /** Max instruction data an invoke() may build, and max event payload. */
 export const MAX_CPI_DATA = 1024;
 export const MAX_EVENT = 1024;

@@ -2,7 +2,7 @@ import ts from "typescript";
 import { heapVecOf } from "../analyze.js";
 import { borshMinSize } from "./borsh.js";
 import { type AccountParam, type ScalarType, type StructDef, type ValueType, isWritable } from "../model.js";
-import { U64, U8, BOOL, PUBKEY, type Value, type CpiProgram, scalarStorageC, optC, emptySizeC } from "./shared.js";
+import { U64, U8, BOOL, PUBKEY, type Value, type CpiProgram, scalarStorageC, optC, emptySizeC, seedsCheckedMark } from "./shared.js";
 import { CpiCoreEmitter } from "./cpi-core.js";
 
 /** Creating accounts: `create` / `createIfNeeded` of program accounts, mints, token accounts and ATAs (with Token-2022 mint extensions), System transfers and createAccount. */
@@ -62,7 +62,7 @@ export abstract class CreateEmitter extends CpiCoreEmitter {
       const created = this.tmp("created");
       this.line(`bool ${created};`);
       this.line(
-        `TS_TRY(ts_create_pda_if_needed(params, a_${payer.name}, a_${target.name}, ${seeds.name}, ${seeds.count}, TS_DISC_${s.name}, ${space}, 8 + ${s.layout === "borsh" ? borshMinSize(s, this.model) : `sizeof(TSS_${s.name})`}, &${b}, &${created}));`,
+        `TS_TRY(ts_create_pda_if_needed(params, a_${payer.name}, a_${target.name}, ${seeds.name}, ${seeds.count}, TS_DISC_${s.name}, ${space}, 8 + ${s.layout === "borsh" ? borshMinSize(s, this.model) : `sizeof(TSS_${s.name})`}, &${b}, &${created}));${seedsCheckedMark(seeds)}`,
       );
       // An existing @layout borsh account is unpacked now (a new one starts from the zeroed struct).
       if (s.layout === "borsh")
@@ -70,7 +70,9 @@ export abstract class CreateEmitter extends CpiCoreEmitter {
       done();
       return { c: created, type: BOOL };
     }
-    this.line(`TS_TRY(ts_create_pda(params, a_${payer.name}, a_${target.name}, ${seeds.name}, ${seeds.count}, TS_DISC_${s.name}, ${space}, &${b}));`);
+    this.line(
+      `TS_TRY(ts_create_pda(params, a_${payer.name}, a_${target.name}, ${seeds.name}, ${seeds.count}, TS_DISC_${s.name}, ${space}, &${b}));${seedsCheckedMark(seeds)}`,
+    );
     done();
     return { c: b, type: U8 };
   }
@@ -119,7 +121,7 @@ export abstract class CreateEmitter extends CpiCoreEmitter {
     const tp = `a_${programs[0]!.name}`;
     const acct = `a_${target.name}`;
     // Seeds, then the values, in source order.
-    let seeds = { name: "NULL", count: 0 as number | string };
+    let seeds = { name: "NULL", count: 0 as number | string, fit: true };
     if (a[1]!.kind !== ts.SyntaxKind.NullKeyword) {
       const s = this.seeds(a[1]!, 1);
       this.recordPda(target, s.idl);
@@ -162,7 +164,7 @@ export abstract class CreateEmitter extends CpiCoreEmitter {
     if (isMint) {
       const [decimals, authority, freeze] = vals;
       createLines.push(
-        `TS_TRY(ts_create_owned(params, a_${payer.name}, ${acct}, ${seeds.name}, ${seeds.count}, &${tp}->key, ${mintSpace}, &${b}));`,
+        `TS_TRY(ts_create_owned(params, a_${payer.name}, ${acct}, ${seeds.name}, ${seeds.count}, &${tp}->key, ${mintSpace}, &${b}));${seedsCheckedMark(seeds)}`,
         ...extLines,
         `TS_TRY(ts_token_init_mint(params, ${tp}, ${acct}, (uint8_t)(${decimals!.c}), ${authority!.c}, ${freeze ? freeze.c : "NULL"}));`,
       );
@@ -171,7 +173,7 @@ export abstract class CreateEmitter extends CpiCoreEmitter {
         this.line(`if (${created}) {`);
         for (const l of createLines) this.line(`  ${l}`);
         this.line(`} else {`);
-        this.line(`  TS_TRY(ts_token_existing(params, ${acct}, ${tp}, ${seeds.name}, ${seeds.count}, &${b}));`);
+        this.line(`  TS_TRY(ts_token_existing(params, ${acct}, ${tp}, ${seeds.name}, ${seeds.count}, &${b}));${seedsCheckedMark(seeds)}`);
         this.line(`  TS_TRY(ts_check_mint(${acct}));`);
         this.line(`  TS_TRY(ts_check_mint_is(${acct}, (uint8_t)(${decimals!.c}), ${authority!.c}, ${freeze ? freeze.c : "NULL"}));`);
         for (const l of extChecks) this.line(`  ${l}`);
@@ -183,7 +185,7 @@ export abstract class CreateEmitter extends CpiCoreEmitter {
       createLines.push(
         `uint64_t ${space};`,
         `TS_TRY(ts_token_account_space(params, ${tp}, a_${mint!.name}, &${space}));`,
-        `TS_TRY(ts_create_owned(params, a_${payer.name}, ${acct}, ${seeds.name}, ${seeds.count}, &${tp}->key, ${space}, &${b}));`,
+        `TS_TRY(ts_create_owned(params, a_${payer.name}, ${acct}, ${seeds.name}, ${seeds.count}, &${tp}->key, ${space}, &${b}));${seedsCheckedMark(seeds)}`,
         `TS_TRY(ts_token_init_account(params, ${tp}, ${acct}, a_${mint!.name}, ${authority!.c}));`,
       );
       if (ifNeeded) {
@@ -191,7 +193,7 @@ export abstract class CreateEmitter extends CpiCoreEmitter {
         this.line(`if (${created}) {`);
         for (const l of createLines) this.line(`  ${l}`);
         this.line(`} else {`);
-        this.line(`  TS_TRY(ts_token_existing(params, ${acct}, ${tp}, ${seeds.name}, ${seeds.count}, &${b}));`);
+        this.line(`  TS_TRY(ts_token_existing(params, ${acct}, ${tp}, ${seeds.name}, ${seeds.count}, &${b}));${seedsCheckedMark(seeds)}`);
         this.line(`  TS_TRY(ts_check_token_account(${acct}));`);
         this.line(
           `  if (!ts_key_eq(ts_token_mint(${acct}), &a_${mint!.name}->key)) TS_FAIL(TS_ERR_TOKEN_MINT, "TypeSOL: ${target.name} is not a token account of ${mint!.name}");`,
@@ -575,7 +577,9 @@ export abstract class CreateEmitter extends CpiCoreEmitter {
     if (ap) this.recordPda(ap, seeds.idl);
     const b = this.tmp("bump");
     this.line(`uint8_t ${b};`);
-    this.line(`TS_TRY(ts_create_pda_owned(params, ${payer.c}, ${acct.c}, ${seeds.name}, ${seeds.count}, &${owner}, ${space}, &${b}));`);
+    this.line(
+      `TS_TRY(ts_create_pda_owned(params, ${payer.c}, ${acct.c}, ${seeds.name}, ${seeds.count}, &${owner}, ${space}, &${b}));${seedsCheckedMark(seeds)}`,
+    );
     return { c: b, type: U8 };
   }
 

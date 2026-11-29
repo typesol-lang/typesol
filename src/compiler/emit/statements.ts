@@ -24,6 +24,7 @@ import {
   type FunctionChoice,
   type Ref,
   cString,
+  fitSuffix,
   fixedVecC,
   helperSignature,
   optC,
@@ -1812,7 +1813,7 @@ export abstract class StatementEmitter extends CpiEmitter {
     const b = bump ? `l_${bump}_${this.temp++}` : this.tmp("bump");
     this.line(`SolPubkey ${key}; uint8_t ${b};`);
     this.line(
-      `if (ts_find_pda(${seeds.name}, ${seeds.count}, ${program.c}, &${key}, &${b}) != SUCCESS) TS_FAIL(TS_ERR_SEEDS, "TypeSOL: no program address for these seeds");`,
+      `if (ts_find_pda${fitSuffix(seeds)}(${seeds.name}, ${seeds.count}, ${program.c}, &${key}, &${b}) != SUCCESS) TS_FAIL(TS_ERR_SEEDS, "TypeSOL: no program address for these seeds");`,
     );
     if (address) this.scopes.at(-1)!.set(address, { c: key, type: PUBKEY, mutable: false });
     if (bump) this.scopes.at(-1)!.set(bump, { c: b, type: { kind: "int", name: "u8" }, mutable: false });

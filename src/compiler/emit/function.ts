@@ -15,7 +15,20 @@ import {
   typeName,
 } from "../model.js";
 import { borshIdentical, borshMinSize } from "./borsh.js";
-import { BOOL, accountLimit, ATA_PROGRAM_BYTES, cBytes, cString, optC, fieldC, storageDecl, helperSignature, emptySizeC, vecLenCheck } from "./shared.js";
+import {
+  BOOL,
+  accountLimit,
+  ATA_PROGRAM_BYTES,
+  cBytes,
+  cString,
+  optC,
+  fieldC,
+  storageDecl,
+  helperSignature,
+  emptySizeC,
+  vecLenCheck,
+  fitSuffix,
+} from "./shared.js";
 import { StatementEmitter } from "./statements.js";
 /**
  * One instruction or helper as a C function: the instruction prologue (account checks, constraints and
@@ -107,7 +120,7 @@ export class FunctionEmitter extends StatementEmitter {
         head.push(
           `  uint8_t eb_${a.name};`,
           `  SolPubkey ek_${a.name};`,
-          `  { SolSignerSeed s = {(const uint8_t *)"__event_authority", 17}; if (ts_find_pda(&s, 1, params->program_id, &ek_${a.name}, &eb_${a.name}) != SUCCESS) TS_FAIL(TS_ERR_SEEDS, "TypeSOL: no event authority"); }`,
+          `  { SolSignerSeed s = {(const uint8_t *)"__event_authority", 17}; if (ts_find_pda_fit(&s, 1, params->program_id, &ek_${a.name}, &eb_${a.name}) != SUCCESS) TS_FAIL(TS_ERR_SEEDS, "TypeSOL: no event authority"); }`,
         );
       else if (k.kind === "eventAuthority")
         head.push(`  uint8_t eb_${a.name};`, `  TS_TRY(ts_check_event_authority(${v}, params->program_id, &eb_${a.name}));`);
@@ -787,6 +800,9 @@ export class FunctionEmitter extends StatementEmitter {
     const c = a.constraints;
     const parts: string[] = [];
     const idl: IdlSeed[] = [];
+    // Every seed's length known here (only a string argument's is not; the count was checked when the seeds were
+    // read): the derivation leaves out the run-time check of the limits.
+    let fit = true;
     for (const named of c.seeds!.names) {
       // "@name" refers to an account parameter (its key) or an argument (its bytes); anything else is a literal.
       // "@name:be" takes an integer's bytes most significant first (Rust's `to_be_bytes()`).
@@ -831,8 +847,10 @@ export class FunctionEmitter extends StatementEmitter {
         const t = arg.type;
         if (t.kind === "int") parts.push(intSeed(`arg_${n}`, scalarSize(t)));
         else if (notInt()) return out;
-        else if (t.kind === "string") parts.push(`{arg_${n}.ptr, arg_${n}.len}`);
-        else if (t.kind === "pubkey") parts.push(`{(const uint8_t *)&arg_${n}, 32}`);
+        else if (t.kind === "string") {
+          parts.push(`{arg_${n}.ptr, arg_${n}.len}`);
+          fit = false;
+        } else if (t.kind === "pubkey") parts.push(`{(const uint8_t *)&arg_${n}, 32}`);
         else if (t.kind === "enum") parts.push(`{(const uint8_t *)&arg_${n}, ${scalarSize(t)}}`);
         else this.reporter.fail(a.node, `Seeds: argument "${n}" of type ${typeName(t)} cannot be a seed`);
         idl.push({
@@ -870,13 +888,13 @@ export class FunctionEmitter extends StatementEmitter {
       // The account's own bump field, or "@acct.field": one stored in another struct account.
       const bump = c.seeds!.bump.startsWith("@") ? `d_${c.seeds!.bump.slice(1).replace(".", "->")}` : `d_${a.name}->${c.seeds!.bump}`;
       out.push(`  ${seeds}[${parts.length}] = (SolSignerSeed){&${bump}, 1};`);
-      out.push(`  TS_TRY(ts_require_pda(a_${a.name}, ${seeds}, ${parts.length + 1}, ${program}));`);
+      out.push(`  TS_TRY(ts_require_pda${fitSuffix({ fit })}(a_${a.name}, ${seeds}, ${parts.length + 1}, ${program}));`);
       this.bumps.set(a.name, bump);
     } else {
       bumpDecls.push(`  uint8_t sb_${a.name}; (void)sb_${a.name};`);
       out.push(`  { SolPubkey pda_${a.name};`);
       out.push(
-        `    if (ts_find_pda(${seeds}, ${parts.length}, ${program}, &pda_${a.name}, &sb_${a.name}) != SUCCESS || !ts_key_eq(&pda_${a.name}, &a_${a.name}->key)) TS_FAIL(TS_ERR_SEEDS, "TypeSOL: ${a.name} is not the expected PDA"); }`,
+        `    if (ts_find_pda${fitSuffix({ fit })}(${seeds}, ${parts.length}, ${program}, &pda_${a.name}, &sb_${a.name}) != SUCCESS || !ts_key_eq(&pda_${a.name}, &a_${a.name}->key)) TS_FAIL(TS_ERR_SEEDS, "TypeSOL: ${a.name} is not the expected PDA"); }`,
       );
       this.bumps.set(a.name, `sb_${a.name}`);
     }

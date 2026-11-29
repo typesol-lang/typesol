@@ -6,9 +6,46 @@ codes, and says so here.
 
 ## Unreleased
 
-Fixes of programs that built but computed wrong results, or failed the build with a crash instead of a message. Every
-program that still builds builds to the same bytes (the 22 programs of test/golden/binaries.json are unchanged); some
-programs that built before are now refused, because their binaries were wrong.
+Fixes of programs that built but computed wrong results, or failed the build with a crash instead of a message, and
+three runtime changes that cost fewer compute units. The fixes alone leave every program that still builds at the same
+bytes; some programs that built before are now refused, because their binaries were wrong. The runtime changes (the
+base58 text of keys, the seed-limit check, the bump search) change binaries: all 22 programs of
+test/golden/binaries.json build differently, from 896 bytes smaller (Marginfi) to 1,712 bytes larger (Phoenix, which
+puts keys in its log lines, as the two Raydium AMMs do), and their tests pass. Error codes and their order are
+unchanged.
+
+- A `Pubkey` or `Hash` in a template string (`` `${key}` ``, so also in `` log(`…${key}`) ``) costs about 460 fewer
+  compute units per key: an instruction logging one random key went from 1,393 to 933 CU, and the official examples'
+  `create_system_account`, `set_favorites` and `create_token_mint` from 4,074 to 3,614, 6,514 to 6,051 and 41,110 to
+  40,646 (`transfer_tokens`, three keys: 8,390 to 7,018). The runtime wrote the base58 text by long division, a 64-bit
+  division per remaining 32-bit limb for every five digits; it now converts the eight limbs at once, multiplying them
+  by a table of constants (each limb's weight written in base 58^5) and carrying, as Firedancer's encoder does. A key
+  whose first 20 bytes are zero (below 2^96) keeps a long division over its last 12, which is cheaper there, and the
+  zero key (the System Program's address) is written directly, so every key measured costs less than before (one key
+  with 0, 1, 2, 3, 4, 5, 6, 8, 12 or 16 leading zero bytes: 895 to 982 CU against 1,007 to 1,393; with 20, 24, 28 or
+  31: 719 to 761 against 726 to 899; the zero key: 193 against 598). The text is the same for every key:
+  test/language/base58.test.ts compares a program's log lines with a reference and @solana/kit's codec on edge cases
+  (zero, all 0xff, 1 to 32 leading zero bytes, powers of 2 and of 58 and their neighbours) and on 20,000 seeded random
+  keys, one in eight with leading zero bytes. `log(key)` (the `sol_log_pubkey` syscall) is unchanged. A program that
+  puts keys in strings is 1.6 to 1.8 KB larger (the table and the two paths).
+- The run-time check of Solana's seed limits (each seed at most 32 bytes, at most 16 seeds with the bump) is left out
+  of a derivation whose seed list cannot exceed them: every seed's length is known at compile time (keys, integers,
+  enums, `bigEndian`, string literals and constants), and the count was already checked by the compiler.
+  `findProgramAddress`, `findProgramAddressBump`, `findProgramAddressWithBump`, `createProgramAddress`, `requirePda`,
+  `Seeds<…>` and the event-authority check use the runtime's unchecked forms for such lists (`ts_find_pda_fit`,
+  `ts_create_pda_address_fit`, `ts_require_pda_fit`). `create`, `createIfNeeded`, `createPda` and the token creates,
+  one copy each in a program, leave it out when every list the program passes them is such a list (the generated C
+  defines `TS_PDA_SEEDS_FIT`). The runtime's own derivations (associated token accounts, Metaplex metadata and
+  editions, ProgramData, the event authority, the extra-account-metas list) leave it out too. A list with a `string`
+  value keeps the check exactly where it was, and a seed over 32 bytes still fails with 2006
+  (test/language/seed-limits.test.ts). A few compute units per derivation: `increment_page_visits` 481 to 449,
+  `close_user` 712 to 686, `counter.initialize` 1,856 to 1,852.
+- The canonical-bump search tries the bumps 255 down to 1, as `sol_try_find_program_address` and
+  `Pubkey::find_program_address` do (Agave's loop runs 255 times from bump 255); it went on to bump 0. Seeds whose
+  bumps 255 to 1 all give points on the curve (a chance of about 2^-255 per list) now have no address, as on Solana:
+  `findProgramAddress` and its forms fail with 2006, and so do `create` and `Seeds<…>` for any account passed, where
+  TypeSOL found bump 0 and an address Solana's derivation never gives. test/language/pda-search.test.ts runs the
+  search with the hash and curve syscalls replaced, so that it chooses which bumps give an address.
 
 - SBPF v0: a call that passes arguments on the stack past a full frame is refused. A helper call with more than 5
   arguments in C puts the rest on the stack, after the caller's locals; with the caller's frame at the 4 KiB limit

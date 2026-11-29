@@ -1,7 +1,19 @@
 import type { Analysis } from "../analyze.js";
 import ts from "typescript";
 import { type FieldType, type ProgramModel, type StructDef } from "../model.js";
-import { accountLimit, cBytes, scalarStorageC, optC, storageDecl, helperSignature, fieldC, fixedVecC, laterVecC, type EmitOptions } from "./shared.js";
+import {
+  accountLimit,
+  cBytes,
+  scalarStorageC,
+  optC,
+  storageDecl,
+  helperSignature,
+  fieldC,
+  fixedVecC,
+  laterVecC,
+  SEEDS_CHECKED_MARK,
+  type EmitOptions,
+} from "./shared.js";
 import { FunctionEmitter } from "./function.js";
 import { emitBorshCodecs, emitNativeBorshCodecs } from "./borsh.js";
 import { emitRbTrees } from "./rbtree.js";
@@ -90,6 +102,9 @@ export function emitProgram(analysis: Analysis, opts: EmitOptions = {}): string 
   if (nativeWrites && typeof nativeWrites.value !== "boolean") reporter.error(analysis.sourceFile, "NATIVE_ACCOUNT_WRITES must be true or false");
   // resizeAccount on a remaining account: the entrypoint records every account's size when the instruction starts.
   if ([...helperBodies, ...ixBodies].some((b) => b.includes("ts_entry_len("))) out.push(`#define TS_RECORD_ENTRY_LEN 1`);
+  // The account-creating runtime helpers leave out the check of the seed limits when every seed list this program
+  // passes them was proven within those limits (see seedsCheckedMark).
+  if (![...helperBodies, ...ixBodies].some((b) => b.includes(SEEDS_CHECKED_MARK))) out.push(`#define TS_PDA_SEEDS_FIT 1`);
   // Native account views share one owner-check cache (ts_owned), zeroed in the entry point.
   if (model.ownerCache) out.push(`#define TS_OWNER_CACHE 1`);
   // An error with code 0 must not return 0 (success): see ts_fail.
