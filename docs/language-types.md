@@ -201,7 +201,8 @@ export function report(owner: Pubkey, amount: u64, limit: Option<u64>): void {
 or `Hash` prints as base58 and an `Option` of an integer, boolean, `Pubkey` or `Hash` as its value or `null`, as
 JavaScript prints it (after `x !== null`, the value). A template is joined in one allocation; text known when the
 program compiles (literals, string and `Pubkey` constants) is folded in; `s += …` grows the newest heap string in
-place. Tagged templates (`` String.raw`…` ``) are refused.
+place. The left side of `s += …` is read before the right side runs, as in JavaScript: a right side that assigns `s`
+(a closure it calls) does not change what is appended to. Tagged templates (`` String.raw`…` ``) are refused.
 
 ## Enums
 
@@ -264,6 +265,7 @@ export function apply(vault: Mut<Vault>, action: Action): void {
 
 - A data enum is a union of object types, each with a `kind` string literal: Rust's enum with fields, Borsh-encoded as
   Anchor encodes one. `a.kind === "Deposit"` or `switch (a.kind)`, and TypeScript narrowing picks the variant.
+  Two data enums are not compared with `===` (refused): compare their `kind`, then the fields of the narrowed variants.
 - Reading a variant's field is checked again at run time: when the value is not that variant, 5112.
 - In account data: 1 tag byte then room for the largest variant. In arguments and events: the tag, then that
   variant's fields.
@@ -312,6 +314,10 @@ export function step(player: Mut<Player>, dx: u64): void {
   The same holds wherever TypeSOL copies a whole value itself (Borsh fields, instruction arguments, a helper's copy of
   a struct argument, events), and a value it zeroes whole (`x.o = null` on an `Option<struct>`, a data-enum literal)
   takes the memset syscall from 192 bytes in account data and 600 in a local.
+- `===`, `!==`, `==` and `!=` on two structs are refused (`=== on two structs is not supported`): a struct is held by
+  reference and copied where JavaScript would share it, so the comparison could not give JavaScript's answer. Compare
+  the fields you need: `a.x === b.x && a.y === b.y`. The same holds for data enums, lists and Options of a struct
+  ([conditions](language-statements.md#conditions)).
 - A struct cannot contain itself.
 
 ### File-local structs
@@ -340,6 +346,7 @@ export function bid(auction: Mut<Auction>, amount: u64, cap: Option<u64>): void 
 ```
 
 - `Option<T>` (or `T | null`) is a value or `null`. Compare with `=== null` / `!== null`; TypeScript narrows it.
+  Two Options of a struct are not compared with `===` (refused): check each against `null`, then compare fields.
 - Using an empty option where a value is needed fails with 5108; `x!` is the value, or 5108.
 - `a ?? b` takes `b` only when `a` is empty, and evaluates `b` only then; the result is an Option when `b` can be null.
 - `===` between options, or with a value, follows JavaScript: `null === null`, and an empty option never equals a
@@ -454,8 +461,8 @@ own PDA must sign, which only its `executeTransaction` does, for a transaction e
   - Setting one up costs about the same at any size: `fixedVec([])` of 1280 bytes is about 10 CU (the free slots are
     zeroed by the memset syscall, the elements written in place, also as a struct literal's field).
 - **Size limit.** One list holds at most 2 KiB of elements (the FixedVec's u32 length aside: `FixedVec<u32, 512>`
-  fits). The 4 KiB stack frame is shared with the rest of the function, and a frame that overflows is reported with
-  its biggest locals; a bigger list is a compile error naming its size. [`@heap`](#heap-values) moves one to the heap.
+  fits). The 4 KiB stack frame (on SBPF v1 and v2, at most 32,767 bytes) is shared with the rest of the function, and
+  a frame that overflows is reported with its biggest locals; a bigger list is a compile error naming its size. [`@heap`](#heap-values) moves one to the heap.
 - A `FixedVec<u8, N>` is also a byte buffer: `pushLE`, `pushKey`, `pushBorsh`, `setLE`, `truncate`
   ([byte builders](language-native.md#byte-strings-built-by-hand)).
 

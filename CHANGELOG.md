@@ -6,6 +6,50 @@ codes, and says so here.
 
 ## Unreleased
 
+Fixes of programs that built but computed wrong results, or failed the build with a crash instead of a message. Every
+program that still builds builds to the same bytes (the 22 programs of test/golden/binaries.json are unchanged); some
+programs that built before are now refused, because their binaries were wrong.
+
+- SBPF v0: a call that passes arguments on the stack past a full frame is refused. A helper call with more than 5
+  arguments in C puts the rest on the stack, after the caller's locals; with the caller's frame at the 4 KiB limit
+  they overwrote the caller's own values. clang's SBF backend printed "A function call in method … overwrites values in
+  the frame" (or "Stack offset of N exceeded max offset of M") and still built, and the build discarded that output: an
+  affected program ran and returned wrong values (one test program returned 0x2048 where 0x32 is right). The build now
+  fails on these messages, naming the instruction or helper and the helpers it calls with arguments on the stack, with
+  what to do (docs/troubleshooting.md). A program that printed the message but happened to compute the right result is
+  refused too.
+- SBPF v1 and v2: a function whose stack frame is over 32,767 bytes is refused. Frames are sized per function there, but
+  a load or store reaches its slot with a signed 16-bit offset, and clang encodes a larger offset wrapped (+34,284 as
+  -31,252) without a message: an affected program built silently and read and wrote the wrong memory (two test
+  programs with frames of 36,288 and 40,384 bytes returned wrong sums). The build now applies clang's frame check at
+  32,767 bytes on v1 and v2, with its own message. A program with a frame between 32,768 and about 34,300 bytes that
+  happened to run correctly is now refused as well; that is intended, as its offsets are past the encodable range.
+- SBPF v1 and v2: a program whose deepest call path needs more than 256 KiB of stack is refused. All the frames of a
+  call path share one 256 KiB stack, and past it the program failed at run time with an access violation (a chain of
+  frames totalling 265,024 bytes failed; 244,800 ran). After linking, the build now measures the deepest path from the
+  program's own instructions (its calls and the frame each function reserves, so a helper clang inlined counts in its
+  caller, and the helpers it calls stay on the path) and refuses one over 262,144 bytes, listing the path with each
+  function's frame. An indirect call, which TypeSOL does not generate, would make the path unmeasurable; such a program
+  is refused with a request to report it.
+- The documentation said the stack limit "does not apply" on SBPF v1 and v2. It now says that the 4 KiB per-function
+  limit is lifted there, but a frame holds at most 32,767 bytes and the whole stack 256 KiB (docs/language-basics.md,
+  docs/troubleshooting.md, docs/language-statements.md, docs/language-types.md).
+- `===`, `!==`, `==` and `!=` on two structs, data enums, lists, Options of a struct or accounts are refused. They
+  compiled to a comparison of C pointers, so they tested where the two values were held, not what they held; and the
+  compiler copies such values where JavaScript would pass the same object (a helper's struct parameter, a local declared
+  with its type), so the answer could differ from JavaScript's: `same(h, h.p, h.p)` with `return p === q` gave false
+  where JavaScript gives true. Each is now a compile error that says what to compare instead (the fields, `.kind`,
+  `.length` and the elements, `.key`). Comparisons of integers, booleans, enums, `Pubkey`s, strings and Options of those,
+  and of an Option with `null`, are unchanged (docs/language-statements.md, "What is refused").
+- `declare function` and overload signatures on a helper crashed the compiler (`TypeError: Cannot read properties of
+  undefined (reading 'kind')`). Both are now refused with a message: a declared function has no body to compile, and
+  overloads are to be written as one function with an `Option<T>` parameter for an argument that may be left out.
+- `s += x` on a local string read `s` after `x` ran. When `x` assigned `s` (through a closure it called), the result was
+  built from the new value: with `s = "A"` and `f` setting `s` to `"B"` and returning `"C"`, `s += f()` gave `BC` where
+  JavaScript gives `AC`, and `` s += `[${f()}]` `` gave `B[C]` for `A[C]`. The value of `s` from before the right side
+  ran is now the one appended to. The generated C is unchanged when the right side does not write `s`. Account text
+  (`FixedString` fields) and `s = s + x` already read the left side first.
+
 ## 0.50.0 — 2026-11-26
 
 A minor release: it adds a port of Percolator v16 (all 50 instructions of aeyakovenko/percolator-prog at 7b110913,

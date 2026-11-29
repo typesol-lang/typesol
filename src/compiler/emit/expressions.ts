@@ -1,7 +1,7 @@
 import ts from "typescript";
 import { base58 } from "../../keys.js";
 import { calleeName, resolveValueType } from "../analyze.js";
-import { INT_INFO, unsignedC, type IntName, type ScalarType, type ValueType, optionKey, sameType, typeName } from "../model.js";
+import { INT_INFO, unsignedC, type FieldType, type IntName, type ScalarType, type ValueType, optionKey, sameType, typeName } from "../model.js";
 import {
   U64,
   U8,
@@ -980,6 +980,7 @@ export abstract class ExpressionEmitter extends StorageEmitter {
       const neg = op === K.ExclamationEqualsEqualsToken || op === K.ExclamationEqualsToken;
       const opt = (left.type.kind === "option" ? left.type : right.type) as ValueType & { kind: "option" };
       const inner = opt.inner;
+      this.refuseReferenceEquality(node, opt);
       const valueEq = (a: string, b: string) =>
         inner.kind === "pubkey" ? `ts_key_eq(&${a}, &${b})` : inner.kind === "bool" ? `((${a} != 0) == (${b} != 0))` : `(${a} == ${b})`;
       const hold = (v: Value, nodeOf: ts.Node) => {
@@ -1015,6 +1016,7 @@ export abstract class ExpressionEmitter extends StorageEmitter {
 
     if (isEq) {
       const neg = op === K.ExclamationEqualsEqualsToken || op === K.ExclamationEqualsToken;
+      this.refuseReferenceEquality(node, left.type);
       const c =
         left.type.kind === "pubkey"
           ? `ts_key_eq(${left.c}, ${right.c})`
@@ -1029,6 +1031,59 @@ export abstract class ExpressionEmitter extends StorageEmitter {
     if (isCmp && left.type.name === "u256") return { c: `(ts_u256_cmp(${left.c}, ${right.c}) ${node.operatorToken.getText()} 0)`, type: BOOL };
     if (isCmp) return { c: `(${left.c} ${node.operatorToken.getText()} ${right.c})`, type: BOOL };
     return this.arith(op as ts.BinaryOperator, left, right, node);
+  }
+
+  /**
+   * `===`, `!==`, `==` and `!=` compare integers, booleans, enums, Pubkeys and strings by value. Every other value is
+   * held in C by a pointer (or a view), and comparing those would compare where the values are, not what they hold:
+   * the compiler copies structs, lists and data enums where JavaScript would pass the same object (a helper's
+   * argument, a local declared with its type), so the result would not be JavaScript's. Refused, with what to compare.
+   */
+  protected refuseReferenceEquality(node: ts.BinaryExpression, type: ValueType | FieldType): void {
+    // The token's own text: the comparison may be one the compiler built (no source text behind it).
+    const op = ts.tokenToString(node.operatorToken.kind) ?? "this comparison";
+    const t = type as { kind: string; inner?: { kind: string } };
+    switch (t.kind) {
+      case "int":
+      case "bool":
+      case "enum":
+      case "pubkey":
+      case "string":
+        return;
+      case "option":
+      case "optionArg":
+        if (t.kind === "option" && t.inner && ["int", "bool", "enum", "pubkey"].includes(t.inner.kind)) return;
+        this.fail(
+          node,
+          `${op} on two Options of a struct is not supported (it would compare where they are held, not their contents): compare each with null, then compare the fields you need`,
+        );
+      case "struct":
+      case "structRef":
+        this.fail(
+          node,
+          `${op} on two structs is not supported: it would compare where they are held, not their contents, and a struct passed to a helper or declared with its type is a copy; compare the fields you need (a.x === b.x && …)`,
+        );
+      case "dataEnum":
+      case "enumRef":
+      case "dataEnumArg":
+        this.fail(
+          node,
+          `${op} on two data enums is not supported: it would compare where they are held, not their contents; compare .kind, then the fields of the narrowed variants`,
+        );
+      case "vec":
+      case "vecArg":
+      case "array":
+      case "arrayArg":
+      case "rawArray":
+        this.fail(
+          node,
+          `${op} on two lists is not supported: it would compare where they are held, not their contents; compare .length and the elements (.get(i))`,
+        );
+      case "account":
+        this.fail(node, `${op} on two accounts is not supported: it would compare where their records are held; compare their addresses (a.key === b.key)`);
+      default:
+        this.fail(node, `${op} is not supported on ${typeName(type as ValueType)} values: compare their fields or their integer values`);
+    }
   }
 
   /** Checked integer arithmetic into a fresh temporary. */

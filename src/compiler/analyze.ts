@@ -590,6 +590,16 @@ export function analyze(entry: string, files?: SourceOverrides): Analysis {
             if (stmt.name) declare(stmt.name, file);
             functions.push({ node: stmt, imports });
           } else {
+            // A helper without a body: `declare function` (nothing to compile) or an overload signature.
+            if (!stmt.body) {
+              const declared = (ts.getModifiers(stmt) ?? []).some((m) => m.kind === ts.SyntaxKind.DeclareKeyword);
+              reporter.fail(
+                stmt,
+                declared
+                  ? "declare function has no body to compile: a program calls only the helpers it defines and TypeSOL's built-ins (another program is called with a CPI)"
+                  : "overload signatures are not supported: write one function, with an Option<T> parameter for an argument that may be left out",
+              );
+            }
             if (stmt.name) declare(stmt.name, file);
             if (stmt.name) helperNodes.push({ node: stmt, name: stmt.name.text, display: stmt.name.text, decl: stmt, imports });
           }
@@ -2270,7 +2280,7 @@ function checkRecursion(sources: HelperSource[], decls: Map<ts.Node, string>, ch
       }
       ts.forEachChild(n, visit);
     };
-    visit(h.node.body!);
+    if (h.node.body) visit(h.node.body);
     calls.set(h.name, out);
   }
   const state = new Map<string, "visiting" | "done">();

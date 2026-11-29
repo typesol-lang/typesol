@@ -14,6 +14,7 @@ import {
   typeName,
 } from "../model.js";
 import {
+  STRING,
   U64,
   BOOL,
   PUBKEY,
@@ -2086,22 +2087,31 @@ export abstract class StatementEmitter extends CpiEmitter {
         const local = cur === current.c && place.write("X") === `${cur} = X`;
         const bare = (e: ts.Expression): ts.Expression => (ts.isParenthesizedExpression(e) ? bare(e.expression) : e);
         const rhsNode = bare(valueNode);
+        // JS reads the left side before the right side runs. A right side that assigns the local (a closure called in
+        // it) leaves the local's old text in a snapshot taken before it ran (settle), which is then appended to and
+        // stored; otherwise the local itself is appended to, as before.
+        const mark = this.lines.length;
+        const old = () => this.settle({ c: cur, type: STRING }, mark).c;
         if (local && ts.isTemplateExpression(rhsNode)) {
           const pieces = this.templatePieces(rhsNode);
+          const to = old();
           if (pieces.text !== undefined)
-            this.line(`TS_TRY(ts_str_append(&${cur}, ts_str((const uint8_t *)${cString(pieces.text)}, ${Buffer.byteLength(pieces.text, "utf8")})));`);
-          else if (pieces.only !== undefined) this.line(`TS_TRY(ts_str_append(&${cur}, ${pieces.only}));`);
-          else this.line(`TS_TRY(ts_str_append_parts(&${cur}, ${pieces.arr}, ${pieces.n}));`);
+            this.line(`TS_TRY(ts_str_append(&${to}, ts_str((const uint8_t *)${cString(pieces.text)}, ${Buffer.byteLength(pieces.text, "utf8")})));`);
+          else if (pieces.only !== undefined) this.line(`TS_TRY(ts_str_append(&${to}, ${pieces.only}));`);
+          else this.line(`TS_TRY(ts_str_append_parts(&${to}, ${pieces.arr}, ${pieces.n}));`);
+          if (to !== cur) this.line(place.write(to) + ";");
           return;
         }
         const rhs = this.toText(valueNode);
+        const from = old();
         if (local) {
-          this.line(`TS_TRY(ts_str_append(&${cur}, ${rhs}));`);
+          this.line(`TS_TRY(ts_str_append(&${from}, ${rhs}));`);
+          if (from !== cur) this.line(place.write(from) + ";");
           return;
         }
         const t = this.tmp("cat");
         this.line(`TS_Str ${t};`);
-        this.line(`TS_TRY(ts_str_concat(${cur}, ${rhs}, &${t}));`);
+        this.line(`TS_TRY(ts_str_concat(${from}, ${rhs}, &${t}));`);
         this.line(place.write(t) + ";");
         return;
       }

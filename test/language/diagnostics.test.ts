@@ -522,6 +522,104 @@ describe("subset enforcement", () => {
   });
 });
 
+describe("equality on values held by reference", () => {
+  const types = `import { type FixedVec } from "typesol";
+export interface Point { x: u64; y: u64; }
+export interface Holder { p: Point; n: u64; e: Ev; o: Option<Point>; o2: Option<Point>; on: Option<u64>; s: FixedString<8>; t: FixedString<8> }
+export type Ev = { kind: "Two"; a: u64 } | { kind: "None" };
+`;
+  const STRUCTS =
+    /on two structs is not supported: it would compare where they are held, not their contents, and a struct passed to a helper or declared with its type is a copy; compare the fields you need/;
+  const cases: [string, string, RegExp][] = [
+    [
+      "struct parameters of a helper (copies the compiler made)",
+      `function same(h: Mut<Holder>, p: Point, q: Point): boolean { h.n += 0n; return p === q; }
+export function run(h: Mut<Holder>): void { h.n = same(h, h.p, h.p) ? 1n : 0n; }`,
+      new RegExp(`=== ${STRUCTS.source}`),
+    ],
+    [
+      "struct locals",
+      `export function run(h: Mut<Holder>, a: u64): void { const p1: Point = { x: a, y: 1n }; const p2: Point = { x: a, y: 1n }; h.n = p1 !== p2 ? 1n : 0n; }`,
+      new RegExp(`!== ${STRUCTS.source}`),
+    ],
+    ["struct arguments", `export function run(h: Mut<Holder>, p: Point, q: Point): void { h.n = p == q ? 1n : 0n; }`, new RegExp(`== ${STRUCTS.source}`)],
+    [
+      "a struct and an account's struct field",
+      `export function run(h: Mut<Holder>): void { const q = h.p; h.n = q === h.p ? 1n : 0n; }`,
+      /this is a Point; read one of its fields/,
+    ],
+    [
+      "data enum arguments",
+      `export function run(h: Mut<Holder>, x: Ev, y: Ev): void { h.n = x != y ? 1n : 0n; }`,
+      /!= on two data enums is not supported: it would compare where they are held, not their contents; compare \.kind, then the fields of the narrowed variants/,
+    ],
+    [
+      "list arguments",
+      `export function run(h: Mut<Holder>, x: Vec<u64>, y: Vec<u64>): void { h.n = x === y ? 1n : 0n; }`,
+      /=== on two lists is not supported: .*compare \.length and the elements/,
+    ],
+    [
+      "FixedVec arguments",
+      `export function run(h: Mut<Holder>, x: FixedVec<u64, 3>, y: FixedVec<u64, 3>): void { h.n = x === y ? 1n : 0n; }`,
+      /=== on two lists is not supported/,
+    ],
+    [
+      "Options of a struct",
+      `export function run(h: Mut<Holder>): void { h.n = h.o === h.o2 ? 1n : 0n; }`,
+      /=== on two Options of a struct is not supported .*: compare each with null, then compare the fields you need/,
+    ],
+    [
+      "Option<struct> arguments",
+      `export function run(h: Mut<Holder>, x: Option<Point>, y: Option<Point>): void { h.n = x !== y ? 1n : 0n; }`,
+      /!== on two Options of a struct is not supported/,
+    ],
+    [
+      "remaining accounts",
+      `export function run(h: Mut<Holder>): void { const r = remainingAccounts(); h.n = r.get(0n) === r.get(1n) ? 1n : 0n; }`,
+      /=== on two accounts is not supported: .*compare their addresses \(a\.key === b\.key\)/,
+    ],
+    // Still compiled: comparisons by value, and Options against null.
+    [
+      "nothing for null checks, Options of a scalar, kinds and strings",
+      `export function run(h: Mut<Holder>, x: Option<Point>, y: Option<u64>, e: Ev): void {
+  h.n = x === null ? 1n : 0n;
+  h.n += h.o !== null ? 1n : 0n;
+  h.n += h.on === y ? 1n : 0n;
+  h.n += e.kind === "Two" ? 1n : 0n;
+  h.n += h.s === h.t ? 1n : 0n;
+  h.n += h.p.x === h.p.y ? 1n : 0n;
+}`,
+      /^$/,
+    ],
+  ];
+  for (const [what, body, expected] of cases) {
+    it(`refuses === and friends on ${what}`, () => {
+      const errs = errorsFor(types + body, `eq_${what.replace(/\W+/g, "_")}`);
+      if (expected.source === "^$") expect(errs).toEqual([]);
+      else expect(errs.join("\n")).toMatch(expected);
+    });
+  }
+});
+
+describe("helpers without a body", () => {
+  it("refuses declare function with a message, not a crash", () => {
+    expect(errorsFor(`declare function ext(x: u64): u64;\nexport function run(b: Mut<Box>): void { b.value = 1n; }`, "declared").join("\n")).toMatch(
+      /declare function has no body to compile: a program calls only the helpers it defines and TypeSOL's built-ins/,
+    );
+  });
+
+  it("refuses overload signatures, pointing at Option parameters", () => {
+    const errs = errorsFor(
+      `function h(x: u64): u64;\nfunction h(x: u64): u64 { return x + 1n; }\nexport function run(b: Mut<Box>): void { b.value = h(1n); }`,
+      "overloads",
+    );
+    expect(errs.join("\n")).toMatch(
+      /overload signatures are not supported: write one function, with an Option<T> parameter for an argument that may be left out/,
+    );
+    expect(errs.join("\n")).not.toMatch(/TypeError|Cannot read properties/);
+  });
+});
+
 describe("hints for newcomers", () => {
   // TypeScript's own advice (install @types/node, add the dom library, return a Promise) points the wrong way in a
   // program; the compiler adds what to write instead, and keeps TypeScript's message.

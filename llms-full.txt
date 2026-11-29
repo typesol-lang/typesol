@@ -676,7 +676,10 @@ From the source alone, a build writes:
 ## Memory: stack and heap
 
 A program runs with a 4 KiB stack frame per function and a heap of 32 KiB. Locals live on the stack: a list local
-holds at most 2 KiB, and a frame that overflows is a compile error that names its biggest locals. Strings built at run
+holds at most 2 KiB, and a frame that overflows is a compile error that names its biggest locals. Under SBPF v1 and v2
+(`--sbpf v1` / `v2`) each function's frame is sized to fit, so the 4 KiB limit is lifted, but one frame holds at most
+32,767 bytes and all the frames of a call path share 256 KiB; the build refuses a program past either
+([troubleshooting](troubleshooting.md#-needs-n-bytes-of-stack-sbpf-v1-allows-one-function-at-most-32767)). Strings built at run
 time and a few other values live on the heap ([heap values](language-types.md#heap-values)), which is never freed
 during an instruction.
 
@@ -917,7 +920,8 @@ export function report(owner: Pubkey, amount: u64, limit: Option<u64>): void {
 or `Hash` prints as base58 and an `Option` of an integer, boolean, `Pubkey` or `Hash` as its value or `null`, as
 JavaScript prints it (after `x !== null`, the value). A template is joined in one allocation; text known when the
 program compiles (literals, string and `Pubkey` constants) is folded in; `s += …` grows the newest heap string in
-place. Tagged templates (`` String.raw`…` ``) are refused.
+place. The left side of `s += …` is read before the right side runs, as in JavaScript: a right side that assigns `s`
+(a closure it calls) does not change what is appended to. Tagged templates (`` String.raw`…` ``) are refused.
 
 ## Enums
 
@@ -980,6 +984,7 @@ export function apply(vault: Mut<Vault>, action: Action): void {
 
 - A data enum is a union of object types, each with a `kind` string literal: Rust's enum with fields, Borsh-encoded as
   Anchor encodes one. `a.kind === "Deposit"` or `switch (a.kind)`, and TypeScript narrowing picks the variant.
+  Two data enums are not compared with `===` (refused): compare their `kind`, then the fields of the narrowed variants.
 - Reading a variant's field is checked again at run time: when the value is not that variant, 5112.
 - In account data: 1 tag byte then room for the largest variant. In arguments and events: the tag, then that
   variant's fields.
@@ -1028,6 +1033,10 @@ export function step(player: Mut<Player>, dx: u64): void {
   The same holds wherever TypeSOL copies a whole value itself (Borsh fields, instruction arguments, a helper's copy of
   a struct argument, events), and a value it zeroes whole (`x.o = null` on an `Option<struct>`, a data-enum literal)
   takes the memset syscall from 192 bytes in account data and 600 in a local.
+- `===`, `!==`, `==` and `!=` on two structs are refused (`=== on two structs is not supported`): a struct is held by
+  reference and copied where JavaScript would share it, so the comparison could not give JavaScript's answer. Compare
+  the fields you need: `a.x === b.x && a.y === b.y`. The same holds for data enums, lists and Options of a struct
+  ([conditions](language-statements.md#conditions)).
 - A struct cannot contain itself.
 
 ### File-local structs
@@ -1056,6 +1065,7 @@ export function bid(auction: Mut<Auction>, amount: u64, cap: Option<u64>): void 
 ```
 
 - `Option<T>` (or `T | null`) is a value or `null`. Compare with `=== null` / `!== null`; TypeScript narrows it.
+  Two Options of a struct are not compared with `===` (refused): check each against `null`, then compare fields.
 - Using an empty option where a value is needed fails with 5108; `x!` is the value, or 5108.
 - `a ?? b` takes `b` only when `a` is empty, and evaluates `b` only then; the result is an Option when `b` can be null.
 - `===` between options, or with a value, follows JavaScript: `null === null`, and an empty option never equals a
@@ -1170,8 +1180,8 @@ own PDA must sign, which only its `executeTransaction` does, for a transaction e
   - Setting one up costs about the same at any size: `fixedVec([])` of 1280 bytes is about 10 CU (the free slots are
     zeroed by the memset syscall, the elements written in place, also as a struct literal's field).
 - **Size limit.** One list holds at most 2 KiB of elements (the FixedVec's u32 length aside: `FixedVec<u32, 512>`
-  fits). The 4 KiB stack frame is shared with the rest of the function, and a frame that overflows is reported with
-  its biggest locals; a bigger list is a compile error naming its size. [`@heap`](#heap-values) moves one to the heap.
+  fits). The 4 KiB stack frame (on SBPF v1 and v2, at most 32,767 bytes) is shared with the rest of the function, and
+  a frame that overflows is reported with its biggest locals; a bigger list is a compile error naming its size. [`@heap`](#heap-values) moves one to the heap.
 - A `FixedVec<u8, N>` is also a byte buffer: `pushLE`, `pushKey`, `pushBorsh`, `setLE`, `truncate`
   ([byte builders](language-native.md#byte-strings-built-by-hand)).
 
@@ -1478,7 +1488,12 @@ A condition (in `if`, `while`, `for`, `? :`, `&&`, `||`, `!`) must be a `boolean
 truthiness: `if (amount)` is refused (`expected boolean, got u64`).
 
 `==` and `!=` compile like `===` and `!==`: both operands have the same type (`operands have different types` otherwise),
-so there is no coercion for the loose forms to do.
+so there is no coercion for the loose forms to do. All four compare integers, booleans, enums, `Pubkey`s, strings and
+Options of those by value. On two structs, data enums, lists, Options of a struct or accounts they are refused: those
+are held by reference, so the comparison would test where they are rather than what they hold, and the compiler copies
+them where JavaScript would pass the same object (a struct argument of a helper, a local declared with its type), so
+the answer would differ from JavaScript's. Compare the fields (`a.x === b.x && a.y === b.y`), a data enum's `.kind`,
+a list's `.length` and elements, or two accounts' `.key`. Comparing an Option with `null` is unchanged.
 
 ## Loops
 
@@ -1675,7 +1690,8 @@ while passing large values by pointer:
 
 ### Inline and @noinline
 
-clang inlines most helpers into their callers, so their locals share the caller's 4 KiB stack frame.
+clang inlines most helpers into their callers, so their locals share the caller's 4 KiB stack frame (on SBPF v1 and v2,
+a frame of at most 32,767 bytes, with 256 KiB for all the frames of a call path).
 `/** @noinline */` on a helper keeps it a function of its own with its own frame (a few CU per call), for work with
 large locals of its own (Phoenix's order ids, built after its event recorder's last CPI):
 
@@ -1915,6 +1931,8 @@ may gain a hint line.
 | enum initializers | `export enum E { A = 1, B = 2 }` | value enum members are numbered 0, 1, 2… in order; leave out initializers |
 | nested `function` declarations | `function inner(x: u64): u64 { return x; }` (in a body) | FunctionDeclaration is not supported in TypeSOL |
 | recursion | `function a(x: u64): u64 { return x === 0n ? 0n : a(x - 1n); }` | recursion is not supported: a -> a |
+| `declare function` | `declare function ext(x: u64): u64;` | declare function has no body to compile: a program calls only the helpers it defines and TypeSOL's built-ins (another program is called with a CPI) |
+| overload signatures | `function h(x: u64): u64;` (before `function h(x: u64): u64 { … }`) | overload signatures are not supported: write one function, with an Option<T> parameter for an argument that may be left out |
 | helpers without a return type | `function h(x: u64) { return x; }` | helper functions need an explicit return type (void, an integer, boolean, Pubkey or a struct) |
 | namespaces | `namespace N { export const x = 1n; }` | namespaces are not supported: use separate files and import from them |
 | npm and Node.js imports | `import { x } from "lodash";` | only imports from "typesol" and relative TypeSOL files ("./math") are allowed, got "lodash" |
@@ -1931,6 +1949,9 @@ may gain a hint line.
 | unary minus on unsigned | `b.value = -n;` | unary minus needs a signed integer (i8 … i128) |
 | operators on `f64` | `b.value = r.x + r.x;` (`r.x: f64`) | + on an f64 is not supported: an f64 is held as its IEEE 754 bits and there is no float arithmetic (this would compute on the bits); compute in integers and make the result with f64FromBits(bits), or take an f64's bits with f64Bits(x) |
 | `===` on `f64` | `if (r.x === r.y) {}` (`f64` fields) | === on an f64 is not supported: an f64 is held as its IEEE 754 bits, and equal bits are not equal numbers (NaN would equal itself, 0 would not equal -0); to compare the bits, write f64Bits(a) === f64Bits(b) |
+| `===` on structs | `if (p === q) {}` (`p`, `q`: `Point` arguments) | === on two structs is not supported: it would compare where they are held, not their contents, and a struct passed to a helper or declared with its type is a copy; compare the fields you need (a.x === b.x && …) |
+| `===` on data enums | `if (e === g) {}` (`e`, `g`: data enum arguments) | === on two data enums is not supported: it would compare where they are held, not their contents; compare .kind, then the fields of the narrowed variants |
+| `===` on lists | `if (u === w) {}` (`u`, `w`: `Vec<u64>` arguments) | === on two lists is not supported: it would compare where they are held, not their contents; compare .length and the elements (.get(i)) |
 | an `f64` as an integer | `b.value = r.x;` (`r.x: f64`) | an f64 is not an integer, so it is not converted to u64: it is held as its IEEE 754 bits, and the integer would be those bits; to use the bits, write f64Bits(x) |
 | an `f64` as text | ``log(`${r.x}`);`` (`r.x: f64`) | an f64 cannot be written as text: there is no float formatting, and the digits would be its IEEE 754 bits read as an integer; to show the bits, write f64Bits(x) |
 | `?.` on a non-optional value | `const v = b?.value;` | ?. works on optional accounts and Option<struct> values (other values are never null) |
@@ -5647,13 +5668,42 @@ a ComputeBudget `requestHeapFrame` instruction to the transaction.
 ### "instruction X (with the helpers inlined into it) needs N bytes of stack; SBPF v0 gives each function 4096"
 
 Under SBPF v0 (the default) every function gets a fixed 4 KiB stack frame, and going past it corrupts memory, so the
-build refuses it. SBPF v1 and v2 (`--sbpf v1` / `v2`) grow frames dynamically, so this limit does not apply there. Large
+build refuses it. SBPF v1 and v2 (`--sbpf v1` / `v2`) size each function's frame, so the 4 KiB limit is lifted there,
+but they have limits of their own (the next two entries). Large
 structs and arrays copied into typed locals (`const q: Big = acct.big`) are the usual cause: bind them without a type
 (`const q = acct.big`, a reference into the account data). The message lists the biggest locals (clang's frame layout: a
 local's name and the source line near it; the locals of an inlined helper show as unnamed, with the helpers' locals that
 may be them). Helpers are often inlined into their instruction, so their locals count toward its frame: mark one `/**
 @noinline */` to give it a 4 KiB frame of its own (a few compute units per call), or declare a large local list or
 struct of an instruction `/** @heap */` to keep it on the heap (about 18 CU for the allocation).
+
+### "… needs N bytes of stack; SBPF v1 allows one function at most 32767"
+
+On SBPF v1 and v2 a load or store reaches its stack slot with a signed 16-bit offset, so a frame over 32,767 bytes
+cannot be addressed: clang's SBF backend builds it anyway, with the large offsets wrapped, and the program reads and
+writes the wrong memory. The build refuses such a frame. The remedies are the ones above: references instead of copies,
+`/** @heap */` on a large local of an instruction, or a `/** @noinline */` helper for work with large locals of its
+own.
+
+### "the deepest call path needs N bytes of stack; SBPF v1 gives all the frames of a call path together 262144"
+
+On SBPF v1 and v2 every frame of a call path (the entrypoint, the instruction, each helper it calls in turn) comes out
+of one 256 KiB stack, and past it the program fails with an access violation. After linking, the build measures the
+deepest path from the program's own code (its calls and the frame each function reserves, so a helper clang inlined
+counts in its caller) and refuses a program whose deepest path is over 262,144 bytes. The message lists the path with
+each function's frame. Shorten it: keep large values in account data or on the heap, or call the helpers with large
+frames one after another rather than from each other. (An indirect call, which TypeSOL does not generate, cannot be
+followed: a program with one is refused with a request to report it.)
+
+### "… a call passes arguments on the stack past the end of the 4096-byte frame of SBPF v0"
+
+A helper call with more than 5 arguments in C (its parameters, plus one for the program's context and one for a
+returned value) passes the rest on the stack, after the caller's locals. When the caller's frame is at the limit,
+those arguments overwrite its own values. clang's SBF backend reports this ("A function call in method … overwrites
+values in the frame") but still builds, and such a program computed wrong results; the build now refuses it, naming the
+function and the helpers it calls with arguments on the stack. Give the helper fewer parameters (a struct parameter is
+passed as one pointer) or make room in the caller as above. The backend's other message, "Stack offset of N exceeded
+max offset of M", is refused the same way.
 
 ### "… is missing, but typesol.json records …"
 

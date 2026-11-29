@@ -356,7 +356,10 @@ From the source alone, a build writes:
 ## Memory: stack and heap
 
 A program runs with a 4 KiB stack frame per function and a heap of 32 KiB. Locals live on the stack: a list local
-holds at most 2 KiB, and a frame that overflows is a compile error that names its biggest locals. Strings built at run
+holds at most 2 KiB, and a frame that overflows is a compile error that names its biggest locals. Under SBPF v1 and v2
+(`--sbpf v1` / `v2`) each function's frame is sized to fit, so the 4 KiB limit is lifted, but one frame holds at most
+32,767 bytes and all the frames of a call path share 256 KiB; the build refuses a program past either
+([troubleshooting](troubleshooting.md#-needs-n-bytes-of-stack-sbpf-v1-allows-one-function-at-most-32767)). Strings built at run
 time and a few other values live on the heap ([heap values](language-types.md#heap-values)), which is never freed
 during an instruction.
 

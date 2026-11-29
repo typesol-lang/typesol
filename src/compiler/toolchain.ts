@@ -110,9 +110,16 @@ export function findToolchain(sbpf: Sbpf = "v0", host: { platform: string; arch:
   };
 }
 
-/** Compile generated C to an SBF shared object (same flags as the SDK's sbf.mk for the chosen SBPF version). */
-/** The SBF stack frame of one function. */
+/** SBPF v0: the fixed stack frame of every function. */
 export const STACK_FRAME = 4096;
+/**
+ * SBPF v1 and v2: the largest frame of one function. Frames are sized per function there, but a load or store
+ * addresses its slot with a signed 16-bit offset from the frame pointer, and the backend encodes a larger offset
+ * wrapped (+34,284 becomes -31,252) without a message: a bigger frame reads and writes the wrong memory.
+ */
+export const STACK_FRAME_V1 = 32767;
+/** SBPF v1 and v2: the stack every frame on a call path shares (64 frames of 4 KiB); past it the program fails. */
+export const STACK_TOTAL_V1 = 262144;
 
 /** clang's flags for SBF objects (the SDK's sbf.mk for the chosen SBPF version, plus TypeSOL's warnings). */
 export function sbfCflags(sbpf: Sbpf = "v0"): string[] {
@@ -122,8 +129,9 @@ export function sbfCflags(sbpf: Sbpf = "v0"): string[] {
     // Generated checks may be always true/false (`a === a`, `enumByte >= 256` for a 256-variant enum); that is not an error.
     "-Wno-tautological-compare",
     // SBPF v0 gives every function a fixed 4 KiB stack frame; past it the program corrupts memory instead of failing.
-    // v1 and v2 grow frames dynamically, so the limit does not apply there.
-    ...(sbpf === "v0" ? [`-Wframe-larger-than=${STACK_FRAME}`] : []),
+    // v1 and v2 size each function's frame, but no frame may pass 32,767 bytes (STACK_FRAME_V1), and all the frames
+    // of a call path share 256 KiB (STACK_TOTAL_V1, checked on the linked program by buildSharedObject).
+    `-Wframe-larger-than=${sbpf === "v0" ? STACK_FRAME : STACK_FRAME_V1}`,
     "-O2",
     "-fno-builtin",
     // One section per function and constant, so the linker's --gc-sections can drop what nothing reaches.
@@ -142,13 +150,26 @@ export function builtinsCflags(sbpf: Sbpf = "v0"): string[] {
   return [...sbfCflags(sbpf), `-DTS_SBPF_${sbpf.toUpperCase()}`];
 }
 
+/**
+ * Compile generated C to an SBF shared object (the SDK's sbf.mk flags for the chosen SBPF version), refusing any
+ * program whose stack does not fit: a frame over the limit (clang's -Wframe-larger-than), a frame the SBF backend
+ * reports it cannot lay out (its own messages, printed while clang still succeeds), and on SBPF v1 and v2 a call path
+ * whose frames together pass 256 KiB (from the linked program's calls and frame-pointer adjustments).
+ */
 export function buildSharedObject(cFile: string, outSo: string, sbpf: Sbpf = "v0", tc = findToolchain(sbpf)): void {
   const obj = outSo.replace(/\.so$/, ".o");
   const builtinsObj = outSo.replace(/\.so$/, ".builtins.o");
   const cflags = sbfCflags(sbpf);
   const incs = tc.includes.flatMap((i, n) => (n < 2 ? ["-isystem", i] : ["-I", i]));
   try {
-    run(tc.clang, [...cflags, ...incs, "-o", obj, "-c", cFile]);
+    const stderr = run(tc.clang, [...cflags, ...incs, "-o", obj, "-c", cFile]);
+    // The SBF backend reports a frame it cannot lay out on stderr and lets clang exit 0: the program would compute
+    // wrong results, so the build stops here.
+    const backend = backendStackError(stderr, sbpf, readFileSync(cFile, "utf8"));
+    if (backend) {
+      rmSync(obj, { force: true });
+      throw backend;
+    }
   } catch (e) {
     const message = (e as Error).message;
     if (!STACK_OVER.test(message)) throw e;
@@ -160,7 +181,7 @@ export function buildSharedObject(cFile: string, outSo: string, sbpf: Sbpf = "v0
       maxBuffer: 256 * 1024 * 1024,
     });
     rmSync(obj, { force: true });
-    throw stackError(message, frameLayouts(res.stderr ?? ""), readFileSync(cFile, "utf8"));
+    throw stackError(message, frameLayouts(res.stderr ?? ""), readFileSync(cFile, "utf8"), sbpf);
   }
   try {
     // The builtins (128-bit multiplication, division and shifts, signed 64-bit division) from the runtime's C, after
@@ -168,6 +189,32 @@ export function buildSharedObject(cFile: string, outSo: string, sbpf: Sbpf = "v0
     // but split into other archive members, so the linker laid them out in another order on each host; this does not.
     run(tc.clang, [...builtinsCflags(sbpf), "-o", builtinsObj, "-c", BUILTINS_SOURCE]);
     linkSharedObject([obj, builtinsObj], outSo, tc);
+    if (sbpf !== "v0") {
+      const deepest = deepestCallPath(readFileSync(outSo));
+      if (deepest.indirect) {
+        // The path through an indirect call cannot be measured, so the stack is not known to fit.
+        rmSync(outSo, { force: true });
+        throw new Error(
+          `the program makes ${deepest.indirect} indirect call${deepest.indirect === 1 ? "" : "s"} (callx), whose targets the SBPF ${sbpf} stack check cannot follow, so it cannot show that the program's frames fit in ${STACK_TOTAL_V1} bytes. ` +
+            "TypeSOL generates no indirect calls with the tested toolchain: please report this with the program.",
+        );
+      }
+      if (deepest.bytes > STACK_TOTAL_V1) {
+        // The program is stripped: a second link that keeps the symbols names the functions on the path.
+        const named = outSo.replace(/\.so$/, ".symbols.so");
+        let names = new Map<number, string>();
+        try {
+          linkSharedObject([obj, builtinsObj], named, tc, [], { keepSymbols: true });
+          names = functionSymbols(readFileSync(named), readFileSync(outSo));
+        } catch {
+          /* no names: the path is given by address */
+        } finally {
+          rmSync(named, { force: true });
+        }
+        rmSync(outSo, { force: true });
+        throw callPathError(deepest, names, sbpf);
+      }
+    }
   } finally {
     rmSync(obj, { force: true }); // the object files are only intermediates
     rmSync(builtinsObj, { force: true });
@@ -175,7 +222,7 @@ export function buildSharedObject(cFile: string, outSo: string, sbpf: Sbpf = "v0
 }
 
 /** Link SBF objects into a program: libc from platform-tools, nothing from its Rust libraries. */
-export function linkSharedObject(objects: string[], outSo: string, tc: Toolchain, extra: string[] = []): void {
+export function linkSharedObject(objects: string[], outSo: string, tc: Toolchain, extra: string[] = [], opts: { keepSymbols?: boolean } = {}): void {
   run(tc.lld, [
     "-z",
     "notext",
@@ -191,7 +238,7 @@ export function linkSharedObject(objects: string[], outSo: string, tc: Toolchain
     // Drop unreachable code (the builtins a program does not call) and the symbol tables, which the loader never
     // reads: smaller programs cost less rent and upload time.
     "--gc-sections",
-    "--strip-all",
+    ...(opts.keepSymbols ? [] : ["--strip-all"]),
     "-lc",
     "-o",
     outSo,
@@ -515,7 +562,7 @@ export function frameLayouts(remarks: string): Map<string, FrameSlot[]> {
  * clang's frame-size errors in the program's terms: which instruction or helper, how much, the locals that take the
  * room (from `layouts`, clang's frame layout of the generated C `c`) and what to do.
  */
-export function stackError(message: string, layouts = new Map<string, FrameSlot[]>(), c = ""): Error {
+export function stackError(message: string, layouts = new Map<string, FrameSlot[]>(), c = "", sbpf: Sbpf = "v0"): Error {
   const over = [...message.matchAll(new RegExp(STACK_OVER.source, "g"))];
   // clang inlines helpers into their callers, so an instruction's frame includes theirs.
   const what = (fn: string) =>
@@ -613,18 +660,299 @@ export function stackError(message: string, layouts = new Map<string, FrameSlot[
         : "")
     );
   };
+  const limit =
+    sbpf === "v0"
+      ? (m: RegExpMatchArray) => `SBPF v0 gives each function ${m[2]}`
+      : (m: RegExpMatchArray) =>
+          `SBPF ${sbpf} allows one function at most ${m[2]} (a load or store reaches its slot with a 16-bit offset, so a larger frame would read and write the wrong memory)`;
   return new Error(
-    over.map((m) => `${what(m[3]!)} needs ${m[1]} bytes of stack; SBPF v0 gives each function ${m[2]}${locals(m[3]!)}`).join("\n") +
-      "\nKeep large structs and arrays in account data (bind them with const: a reference, not a copy), give a large local list or struct its own room with /** @heap */ (in an instruction), or move work that needs large locals of its own into a /** @noinline */ helper, which gets its own 4 KiB frame." +
+    over.map((m) => `${what(m[3]!)} needs ${m[1]} bytes of stack; ${limit(m)}${locals(m[3]!)}`).join("\n") +
+      (sbpf === "v0"
+        ? "\nKeep large structs and arrays in account data (bind them with const: a reference, not a copy), give a large local list or struct its own room with /** @heap */ (in an instruction), or move work that needs large locals of its own into a /** @noinline */ helper, which gets its own 4 KiB frame."
+        : `\nKeep large structs and arrays in account data (bind them with const: a reference, not a copy), give a large local list or struct its own room with /** @heap */ (in an instruction), or move work that needs large locals of its own into a /** @noinline */ helper, which gets a frame of its own (all the frames of a call path share ${STACK_TOTAL_V1} bytes).`) +
       (rest ? `\n${rest}` : ""),
   );
 }
 
-function run(cmd: string, args: string[]) {
-  try {
-    execFileSync(cmd, args, { stdio: ["ignore", "pipe", "pipe"], maxBuffer: 256 * 1024 * 1024 });
-  } catch (e) {
-    const err = e as { stderr?: Buffer; stdout?: Buffer };
-    throw new Error(`${path.basename(cmd)} failed:\n${err.stderr?.toString() ?? ""}${err.stdout?.toString() ?? ""}`);
+/** C functions' bodies in the generated C, by name (`fn_*`, `ix_*`), and the ones declared noinline. */
+function cFunctions(c: string): { bodies: Map<string, string[]>; noinline: Set<string> } {
+  const bodies = new Map<string, string[]>();
+  const noinline = new Set<string>();
+  let current: string[] | undefined;
+  for (const l of c.split("\n")) {
+    const m = /^(__attribute__\(\(noinline\)\) )?static uint64_t ((?:fn|ix)_\w+)\(.*\) \{$/.exec(l);
+    if (m) {
+      bodies.set(m[2]!, (current = []));
+      if (m[1]) noinline.add(m[2]!);
+    } else if (l === "}") current = undefined;
+    else current?.push(l);
   }
+  return { bodies, noinline };
+}
+
+/** The number of arguments of the call whose `(` is at `open` in `text`, or undefined if it does not close there. */
+function callArity(text: string, open: number): number | undefined {
+  let depth = 0;
+  let args = 0;
+  let any = false;
+  for (let i = open; i < text.length; i++) {
+    const ch = text[i];
+    if (ch === "(" || ch === "[" || ch === "{") depth++;
+    else if (ch === ")" || ch === "]" || ch === "}") {
+      if (--depth === 0) return any ? args + 1 : 0;
+    } else if (depth === 1 && ch === ",") args++;
+    else if (depth === 1 && !/\s/.test(ch!)) any = true;
+  }
+  return undefined;
+}
+
+const BACKEND_CALL = /^Error: A function call in method (\w+) overwrites values in the frame/;
+const BACKEND_OFFSET = /^Error: Function (\w+) Stack offset of (\d+) exceeded max offset of (\d+)/;
+
+/**
+ * The SBF backend's own stack messages in clang's stderr, in the program's terms, or undefined when there are none.
+ * The backend prints them and clang still exits 0: "A function call in method F overwrites values in the frame" (a
+ * call that passes arguments on the stack, past a frame at the limit) and "Function F Stack offset of N exceeded max
+ * offset of M". Either way the program it builds may compute wrong results.
+ */
+export function backendStackError(stderr: string, sbpf: Sbpf = "v0", c = ""): Error | undefined {
+  const lines = stderr.split("\n");
+  const calls = [...new Set(lines.flatMap((l) => BACKEND_CALL.exec(l)?.[1] ?? []))];
+  const offsets = new Map<string, RegExpExecArray>();
+  for (const l of lines) {
+    const m = BACKEND_OFFSET.exec(l);
+    if (m && !offsets.has(m[1]!)) offsets.set(m[1]!, m);
+  }
+  if (!calls.length && !offsets.size) return undefined;
+  const what = (fn: string) =>
+    fn.startsWith("ix_") ? `instruction ${fn.slice(3)} (with the helpers inlined into it)` : fn.startsWith("fn_") ? `helper ${fn.slice(3)}()` : fn;
+  const { bodies, noinline } = cFunctions(c);
+  // The helpers `fn` calls with more than 5 C arguments (the rest go on the stack), in it or in the helpers clang
+  // may inline into it.
+  const stackArgCalls = (fn: string): string[] => {
+    const out = new Set<string>();
+    const seen = new Set<string>([fn]);
+    const visit = (f: string) => {
+      const body = (bodies.get(f) ?? []).join("\n");
+      for (const call of body.matchAll(/\b(fn_\w+)\(/g)) {
+        const callee = call[1]!;
+        const n = callArity(body, call.index! + callee.length);
+        if (n !== undefined && n > 5) out.add(`${callee.slice(3)}()`);
+        if (!seen.has(callee) && !noinline.has(callee)) {
+          seen.add(callee);
+          visit(callee);
+        }
+      }
+    };
+    visit(fn);
+    return [...out];
+  };
+  const frame = sbpf === "v0" ? `the ${STACK_FRAME}-byte frame of SBPF v0` : "its frame";
+  const parts = [
+    ...calls.map((fn) => {
+      const callees = stackArgCalls(fn);
+      return (
+        `${what(fn)}: a call passes arguments on the stack past the end of ${frame}, which overwrites the frame's own values (clang's SBF backend reports this and builds anyway; the program would compute wrong results)` +
+        (callees.length
+          ? `\n  helpers it calls with more than 5 arguments in C (its parameters, plus one for the program's context and one for a returned value): ${callees.join(", ")}`
+          : "") +
+        "\nGive the called helper fewer parameters (a struct parameter is passed as one pointer), or make room in the caller: keep large structs and arrays in account data (bind them with const: a reference, not a copy), give a large local list or struct its own room with /** @heap */ (in an instruction), or move work that needs large locals into a /** @noinline */ helper."
+      );
+    }),
+    ...[...offsets.values()].map(
+      (m) =>
+        `${what(m[1]!)} needs a stack offset of ${m[2]} bytes; its frame allows ${m[3]} (clang's SBF backend reports this and builds anyway; the program would compute wrong results)` +
+        "\nKeep large structs and arrays in account data (bind them with const: a reference, not a copy), give a large local list or struct its own room with /** @heap */ (in an instruction), or move work that needs large locals of its own into a /** @noinline */ helper.",
+    ),
+  ];
+  return new Error(parts.join("\n"));
+}
+
+/** The deepest call path of a linked SBPF v1/v2 program: its functions (by address) and their frames together. */
+export interface CallPath {
+  /** The frames of the path's functions together, in bytes. */
+  bytes: number;
+  /** The path from the entrypoint, each function's address (in .text) and frame. */
+  path: { address: number; frame: number }[];
+  /** Indirect calls (callx) in functions reachable from the entrypoint, whose targets the check cannot follow. */
+  indirect: number;
+}
+
+interface ElfSection {
+  name: string;
+  type: number;
+  addr: number;
+  offset: number;
+  size: number;
+  link: number;
+}
+
+function elfSections(elf: Buffer): ElfSection[] {
+  if (elf.length < 0x40 || elf.readUInt32BE(0) !== 0x7f454c46) throw new Error("not an ELF file");
+  const shoff = Number(elf.readBigUInt64LE(0x28));
+  const shentsize = elf.readUInt16LE(0x3a);
+  const shnum = elf.readUInt16LE(0x3c);
+  const shstrndx = elf.readUInt16LE(0x3e);
+  const raw = Array.from({ length: shnum }, (_, i) => {
+    const at = shoff + i * shentsize;
+    return {
+      nameOff: elf.readUInt32LE(at),
+      type: elf.readUInt32LE(at + 4),
+      addr: Number(elf.readBigUInt64LE(at + 0x10)),
+      offset: Number(elf.readBigUInt64LE(at + 0x18)),
+      size: Number(elf.readBigUInt64LE(at + 0x20)),
+      link: elf.readUInt32LE(at + 0x28),
+    };
+  });
+  const strtab = raw[shstrndx]?.offset ?? 0;
+  return raw.map(({ nameOff, ...r }) => ({ ...r, name: elf.toString("latin1", strtab + nameOff, elf.indexOf(0, strtab + nameOff)) }));
+}
+
+/**
+ * The deepest call path of a linked SBPF v1/v2 program, from its own instructions: functions start at the
+ * entrypoint and at every target of an internal call (`call` with a pc-relative target; a call the loader resolves
+ * through a relocation is a syscall, which runs outside the program's stack), and a function's frame is what it
+ * subtracts from the frame pointer r10 (`add64 r10, -N`). Since this is the code clang produced, a helper it inlined
+ * adds its locals to its caller's frame and its calls to the caller's calls.
+ *
+ * Not followed: indirect calls (`callx`), counted in `indirect`; TypeSOL emits none (closures are expanded where
+ * they are called). A cycle (recursion) throws: TypeSOL refuses recursion, so it would be a compiler bug.
+ */
+export function deepestCallPath(elf: Buffer): CallPath {
+  const sections = elfSections(elf);
+  const text = sections.find((s) => s.name === ".text");
+  if (!text) throw new Error("the program has no .text section");
+  const entry = Number(elf.readBigUInt64LE(0x18));
+  // Call sites the loader patches: R_SBF_64_32 (10) relocations, the syscalls of a program without static syscalls.
+  const relocated = new Set<number>();
+  for (const s of sections) {
+    if (s.type !== 9) continue; // SHT_REL
+    for (let at = s.offset; at + 16 <= s.offset + s.size; at += 16)
+      if ((Number(elf.readBigUInt64LE(at + 8)) & 0xffffffff) === 10) relocated.add(Number(elf.readBigUInt64LE(at)));
+  }
+  const count = Math.floor(text.size / 8);
+  const op = (i: number) => elf[text.offset + i * 8]!;
+  const regs = (i: number) => elf[text.offset + i * 8 + 1]!;
+  const imm = (i: number) => elf.readInt32LE(text.offset + i * 8 + 4);
+  const at = (address: number) => (address - text.addr) / 8;
+  const starts = new Set<number>([at(entry)]);
+  const calls: [number, number][] = [];
+  for (let i = 0; i < count; i++) {
+    if (op(i) === 0x85 && !relocated.has(text.addr + i * 8)) {
+      const target = i + 1 + imm(i);
+      if (target < 0 || target >= count) throw new Error(`a call at .text+0x${(i * 8).toString(16)} leaves the program's code`);
+      starts.add(target);
+      calls.push([i, target]);
+    }
+    // lddw takes two instruction slots (SBPF v1; v2 has no lddw, and its 0x18 is not an instruction either).
+    if (op(i) === 0x18 && i + 1 < count && op(i + 1) === 0) i++;
+  }
+  const sorted = [...starts].sort((a, b) => a - b);
+  const owner = (i: number) => {
+    let lo = 0;
+    let hi = sorted.length - 1;
+    if (i < sorted[0]!) return undefined;
+    while (lo < hi) {
+      const mid = (lo + hi + 1) >> 1;
+      if (sorted[mid]! <= i) lo = mid;
+      else hi = mid - 1;
+    }
+    return sorted[lo];
+  };
+  const fns = new Map(sorted.map((s) => [s, { frame: 0, callees: new Set<number>(), indirect: 0 }]));
+  for (let i = 0; i < count; i++) {
+    const f = owner(i);
+    if (f !== undefined) {
+      const fn = fns.get(f)!;
+      if (op(i) === 0x07 && (regs(i) & 0x0f) === 10 && imm(i) < 0) fn.frame += -imm(i);
+      else if (op(i) === 0x8d) fn.indirect++;
+    }
+    if (op(i) === 0x18 && i + 1 < count && op(i + 1) === 0) i++;
+  }
+  for (const [site, target] of calls) {
+    const f = owner(site);
+    if (f !== undefined) fns.get(f)!.callees.add(target);
+  }
+  const memo = new Map<number, { bytes: number; next?: number }>();
+  const visiting = new Set<number>();
+  let indirect = 0;
+  const deepest = (f: number): number => {
+    const known = memo.get(f);
+    if (known) return known.bytes;
+    if (visiting.has(f)) throw new Error(`the program's calls form a cycle through .text+0x${(f * 8).toString(16)}: its stack cannot be bounded`);
+    visiting.add(f);
+    const fn = fns.get(f)!;
+    indirect += fn.indirect;
+    let best = { bytes: fn.frame } as { bytes: number; next?: number };
+    for (const c of [...fn.callees].sort((a, b) => a - b)) {
+      const b = fn.frame + deepest(c);
+      if (b > best.bytes) best = { bytes: b, next: c };
+    }
+    visiting.delete(f);
+    memo.set(f, best);
+    return best.bytes;
+  };
+  const root = at(entry);
+  const bytes = deepest(root);
+  const path: CallPath["path"] = [];
+  for (let f: number | undefined = root; f !== undefined; f = memo.get(f)!.next) path.push({ address: f * 8, frame: fns.get(f)!.frame });
+  return { bytes, path, indirect };
+}
+
+/**
+ * Function names by .text offset, from `named` (the same program linked with its symbols), when its code is the code
+ * of `stripped`; empty otherwise.
+ */
+export function functionSymbols(named: Buffer, stripped: Buffer): Map<number, string> {
+  const out = new Map<number, string>();
+  const ns = elfSections(named);
+  const text = ns.find((s) => s.name === ".text");
+  const other = elfSections(stripped).find((s) => s.name === ".text");
+  if (
+    !text ||
+    !other ||
+    text.addr !== other.addr ||
+    !named.subarray(text.offset, text.offset + text.size).equals(stripped.subarray(other.offset, other.offset + other.size))
+  )
+    return out;
+  for (const s of ns) {
+    if (s.type !== 2) continue; // SHT_SYMTAB
+    const strtab = ns[s.link]!;
+    for (let at = s.offset; at + 24 <= s.offset + s.size; at += 24) {
+      if ((named[at + 4]! & 0xf) !== 2) continue; // STT_FUNC
+      const value = Number(named.readBigUInt64LE(at + 8));
+      const nameAt = strtab.offset + named.readUInt32LE(at);
+      const name = named.toString("latin1", nameAt, named.indexOf(0, nameAt));
+      if (name && value >= text.addr && value < text.addr + text.size) out.set(value - text.addr, name);
+    }
+  }
+  return out;
+}
+
+/** The error for a call path whose frames pass SBPF v1/v2's 256 KiB of stack. */
+export function callPathError(deepest: CallPath, names: Map<number, string>, sbpf: Sbpf): Error {
+  const what = (fn: string) => (fn.startsWith("ix_") ? `instruction ${fn.slice(3)}` : fn.startsWith("fn_") ? `${fn.slice(3)}()` : fn);
+  const steps = deepest.path.map(
+    (p) =>
+      `${(() => {
+        const n = names.get(p.address);
+        return n ? what(n) : `.text+0x${p.address.toString(16)}`;
+      })()} ${p.frame}`,
+  );
+  return new Error(
+    `the deepest call path needs ${deepest.bytes} bytes of stack; SBPF ${sbpf} gives all the frames of a call path together ${STACK_TOTAL_V1} (256 KiB), and past that the program fails with an access violation\n` +
+      `  path (function and frame bytes): ${steps.join(" -> ")}\n` +
+      "Keep large structs and arrays in account data (bind them with const: a reference, not a copy), give a large local list or struct of an instruction its own room with /** @heap */, or call the helpers with large frames one after another instead of from each other.",
+  );
+}
+
+/** Run a tool; its stderr when it succeeds (clang's SBF backend reports some errors there and exits 0). */
+function run(cmd: string, args: string[]): string {
+  const res = spawnSync(cmd, args, { stdio: ["ignore", "pipe", "pipe"], maxBuffer: 256 * 1024 * 1024 });
+  if (res.error) throw new Error(`${path.basename(cmd)} failed:\n${res.error.message}`);
+  if (res.status !== 0)
+    throw new Error(
+      `${path.basename(cmd)} failed:\n${res.stderr?.toString() ?? ""}${res.stdout?.toString() ?? ""}${res.signal ? `(killed by ${res.signal})` : ""}`,
+    );
+  return res.stderr?.toString() ?? "";
 }

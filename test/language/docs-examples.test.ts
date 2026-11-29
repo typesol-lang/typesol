@@ -230,6 +230,21 @@ const REFUSED: [example: string, program: string, stable: string][] = [
     "+ on an f64 is not supported: an f64 is held as its IEEE 754 bits and there is no float arithmetic",
   ],
   [
+    "if (p === q) {}",
+    `${H}export function f(b: Mut<Box>, p: Point, q: Point): void { if (p === q) {} }`,
+    "=== on two structs is not supported: it would compare where they are held, not their contents, and a struct passed to a helper or declared with its type is a copy; compare the fields you need (a.x === b.x && …)",
+  ],
+  [
+    "if (e === g) {}",
+    `${H}export type Ev = { kind: "A"; v: u64 } | { kind: "B" };\nexport function f(b: Mut<Box>, e: Ev, g: Ev): void { if (e === g) {} }`,
+    "=== on two data enums is not supported: it would compare where they are held, not their contents; compare .kind, then the fields of the narrowed variants",
+  ],
+  [
+    "if (u === w) {}",
+    `${H}export function f(b: Mut<Box>, u: Vec<u64>, w: Vec<u64>): void { if (u === w) {} }`,
+    "=== on two lists is not supported: it would compare where they are held, not their contents; compare .length and the elements (.get(i))",
+  ],
+  [
     "b.value = r.x;",
     `${H}export interface R { x: f64; }\nexport function f(b: Mut<Box>, r: Mut<R>): void { b.value = r.x; }`.replace("type u64,", "type u64, type f64,"),
     "an f64 is not an integer, so it is not converted to u64",
@@ -277,6 +292,12 @@ const REFUSED: [example: string, program: string, stable: string][] = [
     "checkProof(leaf, proof, root);",
     `import { type Hash, type Vec, merkleVerify } from "typesol";\nfunction checkProof(leaf: Hash, proof: Vec<Hash>, root: Hash): boolean {\n  return merkleVerify(leaf, proof, root);\n}\nexport function f(leaf: Hash, proof: Vec<Hash>, root: Hash): void {\n  checkProof(leaf, proof, root);\n}\n`,
     "the result of checkProof is discarded, so nothing is checked: it returns the result of merkleVerify; write require(checkProof(…), error)",
+  ],
+  ["declare function ext(x: u64): u64;", top("declare function ext(x: u64): u64;"), "declare function has no body to compile"],
+  [
+    "function h(x: u64): u64;",
+    top("function h(x: u64): u64;\nfunction h(x: u64): u64 { return x; }"),
+    "overload signatures are not supported: write one function, with an Option<T> parameter",
   ],
   [
     'export enum E { A = "a", /* @code 6100 */ B = "b" }',

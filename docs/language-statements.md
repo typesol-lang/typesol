@@ -148,7 +148,12 @@ A condition (in `if`, `while`, `for`, `? :`, `&&`, `||`, `!`) must be a `boolean
 truthiness: `if (amount)` is refused (`expected boolean, got u64`).
 
 `==` and `!=` compile like `===` and `!==`: both operands have the same type (`operands have different types` otherwise),
-so there is no coercion for the loose forms to do.
+so there is no coercion for the loose forms to do. All four compare integers, booleans, enums, `Pubkey`s, strings and
+Options of those by value. On two structs, data enums, lists, Options of a struct or accounts they are refused: those
+are held by reference, so the comparison would test where they are rather than what they hold, and the compiler copies
+them where JavaScript would pass the same object (a struct argument of a helper, a local declared with its type), so
+the answer would differ from JavaScript's. Compare the fields (`a.x === b.x && a.y === b.y`), a data enum's `.kind`,
+a list's `.length` and elements, or two accounts' `.key`. Comparing an Option with `null` is unchanged.
 
 ## Loops
 
@@ -345,7 +350,8 @@ while passing large values by pointer:
 
 ### Inline and @noinline
 
-clang inlines most helpers into their callers, so their locals share the caller's 4 KiB stack frame.
+clang inlines most helpers into their callers, so their locals share the caller's 4 KiB stack frame (on SBPF v1 and v2,
+a frame of at most 32,767 bytes, with 256 KiB for all the frames of a call path).
 `/** @noinline */` on a helper keeps it a function of its own with its own frame (a few CU per call), for work with
 large locals of its own (Phoenix's order ids, built after its event recorder's last CPI):
 
@@ -585,6 +591,8 @@ may gain a hint line.
 | enum initializers | `export enum E { A = 1, B = 2 }` | value enum members are numbered 0, 1, 2… in order; leave out initializers |
 | nested `function` declarations | `function inner(x: u64): u64 { return x; }` (in a body) | FunctionDeclaration is not supported in TypeSOL |
 | recursion | `function a(x: u64): u64 { return x === 0n ? 0n : a(x - 1n); }` | recursion is not supported: a -> a |
+| `declare function` | `declare function ext(x: u64): u64;` | declare function has no body to compile: a program calls only the helpers it defines and TypeSOL's built-ins (another program is called with a CPI) |
+| overload signatures | `function h(x: u64): u64;` (before `function h(x: u64): u64 { … }`) | overload signatures are not supported: write one function, with an Option<T> parameter for an argument that may be left out |
 | helpers without a return type | `function h(x: u64) { return x; }` | helper functions need an explicit return type (void, an integer, boolean, Pubkey or a struct) |
 | namespaces | `namespace N { export const x = 1n; }` | namespaces are not supported: use separate files and import from them |
 | npm and Node.js imports | `import { x } from "lodash";` | only imports from "typesol" and relative TypeSOL files ("./math") are allowed, got "lodash" |
@@ -601,6 +609,9 @@ may gain a hint line.
 | unary minus on unsigned | `b.value = -n;` | unary minus needs a signed integer (i8 … i128) |
 | operators on `f64` | `b.value = r.x + r.x;` (`r.x: f64`) | + on an f64 is not supported: an f64 is held as its IEEE 754 bits and there is no float arithmetic (this would compute on the bits); compute in integers and make the result with f64FromBits(bits), or take an f64's bits with f64Bits(x) |
 | `===` on `f64` | `if (r.x === r.y) {}` (`f64` fields) | === on an f64 is not supported: an f64 is held as its IEEE 754 bits, and equal bits are not equal numbers (NaN would equal itself, 0 would not equal -0); to compare the bits, write f64Bits(a) === f64Bits(b) |
+| `===` on structs | `if (p === q) {}` (`p`, `q`: `Point` arguments) | === on two structs is not supported: it would compare where they are held, not their contents, and a struct passed to a helper or declared with its type is a copy; compare the fields you need (a.x === b.x && …) |
+| `===` on data enums | `if (e === g) {}` (`e`, `g`: data enum arguments) | === on two data enums is not supported: it would compare where they are held, not their contents; compare .kind, then the fields of the narrowed variants |
+| `===` on lists | `if (u === w) {}` (`u`, `w`: `Vec<u64>` arguments) | === on two lists is not supported: it would compare where they are held, not their contents; compare .length and the elements (.get(i)) |
 | an `f64` as an integer | `b.value = r.x;` (`r.x: f64`) | an f64 is not an integer, so it is not converted to u64: it is held as its IEEE 754 bits, and the integer would be those bits; to use the bits, write f64Bits(x) |
 | an `f64` as text | ``log(`${r.x}`);`` (`r.x: f64`) | an f64 cannot be written as text: there is no float formatting, and the digits would be its IEEE 754 bits read as an integer; to show the bits, write f64Bits(x) |
 | `?.` on a non-optional value | `const v = b?.value;` | ?. works on optional accounts and Option<struct> values (other values are never null) |
