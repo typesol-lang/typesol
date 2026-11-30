@@ -6,13 +6,21 @@ codes, and says so here.
 
 ## Unreleased
 
-Fixes of programs that built but computed wrong results, or failed the build with a crash instead of a message, and
-three runtime changes that cost fewer compute units. The fixes alone leave every program that still builds at the same
-bytes; some programs that built before are now refused, because their binaries were wrong. The runtime changes (the
-base58 text of keys, the seed-limit check, the bump search) change binaries: all 22 programs of
-test/golden/binaries.json build differently, from 896 bytes smaller (Marginfi) to 1,712 bytes larger (Phoenix, which
-puts keys in its log lines, as the two Raydium AMMs do), and their tests pass. Error codes and their order are
-unchanged.
+## 0.51.0 — 2026-11-30
+
+A minor release: it fixes programs that built but computed wrong results (stack frames the SBF backend lays out wrongly
+on SBPF v0, v1 and v2, `===` on structs, data enums and lists, `s += f()` on strings, `loadAccountMut` views kept
+after a `break` or `return`) and two compiler crashes, makes three runtime paths cheaper (the base58 text of keys,
+the seed-limit check, the bump search), adds object-type structs, `extends`, struct spreads, labeled statements and
+`||=`, `&&=`, `??=`, and lays out a program that does not fit the stack another way before refusing it. Changed,
+now refused: a v0 call that passes arguments past a full frame, a v1/v2 frame over 32,767 bytes or call path over
+256 KiB (each only when the new layouts do not make it fit), and `===`, `!==`, `==`, `!=` on structs, data enums,
+lists, Options of a struct and accounts; their binaries were wrong. Changed: seeds whose bumps 255 to 1 are all on the
+curve have no address (2006), as on Solana. Error codes and their order are otherwise unchanged. Of the 81 programs
+both releases build, 32 build to the same bytes as with 0.50.0 and 49 differ, all from the runtime changes, from 896 bytes smaller
+(Marginfi) to 1,840 bytes larger (the program-examples create-account, which writes a key into a log line; Phoenix,
+which does too, is 1,712 larger); their tests pass. The fixes and the language
+additions alone leave every program that still builds at the same bytes.
 
 - A `Pubkey` or `Hash` in a template string (`` `${key}` ``, so also in `` log(`…${key}`) ``) costs about 460 fewer
   compute units per key: an instruction logging one random key went from 1,393 to 933 CU, and the official examples'
