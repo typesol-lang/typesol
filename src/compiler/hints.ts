@@ -97,6 +97,8 @@ export function hintForTypeScript(d: ts.Diagnostic, message: string, libPath: st
         return "pass a remaining account (remainingAccounts().get(i)) or an AccountInfo parameter; a declared parameter of a program or sysvar type is used as it is";
       if (/\bDate\.now\(|\bnew Date\b/.test(line)) return CLOCK_HINT;
       if (/\bMath\.\w+\(/.test(line)) return MINMAX_HINT;
+      if (/'number'/.test(message) && /\.length\b/.test(line))
+        return "a string's .length is a JavaScript number: byteLength(s) gives its size in bytes as a u64 (lists have .length as a u64)";
       if (/\bbigint\b/.test(message) && (/\bnumber\b/.test(message) || /'-?\d+'/.test(message))) return BIGINT_HINT;
       return undefined;
     case 7053: // Element implicitly has an 'any' type because expression of type '0' can't be used to index type 'FixedArray<…>'.
@@ -137,9 +139,14 @@ const SYNTAX: Partial<Record<ts.SyntaxKind, string>> = {
 };
 
 /** "ClassDeclaration is not supported …" in words a TypeScript developer recognizes. */
-export function unsupportedSyntax(kind: ts.SyntaxKind, where: "top level" | "expression"): string {
+export function unsupportedSyntax(kind: ts.SyntaxKind, where: "top level" | "expression", node?: ts.Node): string {
   const known = SYNTAX[kind];
   if (known) return known;
+  if (node && ts.isExportDeclaration(node))
+    return node.moduleSpecifier
+      ? `re-exports (${node.getText().replace(/;$/, "")}) are not supported: import the name from the file that declares it`
+      : "export lists (export { a, b }) are not supported: write export on each declaration (export function a(…))";
+  if (node && ts.isExportAssignment(node)) return "export default is not supported: write export on the declaration (export function name(…))";
   return where === "top level"
     ? `this kind of statement (${ts.SyntaxKind[kind]}) is not supported at the top level of a TypeSOL file`
     : `this syntax (${ts.SyntaxKind[kind]}) is not supported in TypeSOL expressions`;

@@ -167,7 +167,7 @@ export function updateConfig(ws: Workspace, edit: (raw: { programs: Record<strin
 export function buildWorkspace(
   ws: Workspace,
   names = Object.keys(ws.programs),
-  opts: { sbpf?: Sbpf; profile?: boolean; needKeypair?: boolean } = {},
+  opts: { sbpf?: Sbpf; profile?: boolean; needKeypair?: boolean; stackAuto?: boolean } = {},
 ): { paths: ProgramPaths; address: string; created: boolean; keyless?: boolean; result: BuildResult; clientPath: string }[] {
   return names.map((name) => {
     const paths = programPaths(ws, name);
@@ -175,7 +175,7 @@ export function buildWorkspace(
     // another process building it at the same time (vitest runs test files in parallel workers) would overwrite them.
     return withBuildLock(paths.outDir, () => {
       const { address, created, keyless } = programAddress(ws, name, { needKeypair: opts.needKeypair });
-      const result = build(paths.entry, paths.outDir, address, { sbpf: opts.sbpf ?? ws.sbpf, profile: opts.profile });
+      const result = build(paths.entry, paths.outDir, address, { sbpf: opts.sbpf ?? ws.sbpf, profile: opts.profile, stackAuto: opts.stackAuto });
       // The TypeScript client (docs/client.md) is written with the build, from the same IDL.
       const clientPath = writeClient(result.idl, path.join(paths.outDir, `${result.model.name}.client.ts`)).path;
       return { paths, address, created, keyless, result, clientPath };

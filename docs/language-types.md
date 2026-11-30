@@ -201,7 +201,8 @@ export function report(owner: Pubkey, amount: u64, limit: Option<u64>): void {
 or `Hash` prints as base58 and an `Option` of an integer, boolean, `Pubkey` or `Hash` as its value or `null`, as
 JavaScript prints it (after `x !== null`, the value). A template is joined in one allocation; text known when the
 program compiles (literals, string and `Pubkey` constants) is folded in; `s += …` grows the newest heap string in
-place. Tagged templates (`` String.raw`…` ``) are refused.
+place. The left side of `s += …` is read before the right side runs, as in JavaScript: a right side that assigns `s`
+(a closure it calls) does not change what is appended to. Tagged templates (`` String.raw`…` ``) are refused.
 
 ## Enums
 
@@ -264,6 +265,7 @@ export function apply(vault: Mut<Vault>, action: Action): void {
 
 - A data enum is a union of object types, each with a `kind` string literal: Rust's enum with fields, Borsh-encoded as
   Anchor encodes one. `a.kind === "Deposit"` or `switch (a.kind)`, and TypeScript narrowing picks the variant.
+  Two data enums are not compared with `===` (refused): compare their `kind`, then the fields of the narrowed variants.
 - Reading a variant's field is checked again at run time: when the value is not that variant, 5112.
 - In account data: 1 tag byte then room for the largest variant. In arguments and events: the tag, then that
   variant's fields.
@@ -299,7 +301,10 @@ export function step(player: Mut<Player>, dx: u64): void {
 ```
 
 - An `interface` with fixed-size fields is a struct; exported ones are in the IDL. Fields are stored in declaration
-  order, back to back, with no padding.
+  order, back to back, with no padding. An object type alias is the same struct: `export type Point = { x: u64; y: u64 }`
+  works wherever `export interface Point { … }` does (account data, arguments, results, events, helper parameters,
+  fields of other structs). An object type with `kind: "Name"` is a [data enum](#data-enums) of one variant instead.
+  Account groups are interfaces only.
 - A struct literal names every field (`{ x, y: 2n }`); a missing or unknown field is an error. An object literal needs
   a known struct type: a typed local (`const p: Point = { … }`), a field, a helper parameter, `emit<T>(…)`.
 - `a.home = b.home` copies the whole struct, as Rust and Anchor do; how `const` binds one is in [copies and
@@ -312,7 +317,71 @@ export function step(player: Mut<Player>, dx: u64): void {
   The same holds wherever TypeSOL copies a whole value itself (Borsh fields, instruction arguments, a helper's copy of
   a struct argument, events), and a value it zeroes whole (`x.o = null` on an `Option<struct>`, a data-enum literal)
   takes the memset syscall from 192 bytes in account data and 600 in a local.
+- `===`, `!==`, `==` and `!=` on two structs are refused (`=== on two structs is not supported`): a struct is held by
+  reference and copied where JavaScript would share it, so the comparison could not give JavaScript's answer. Compare
+  the fields you need: `a.x === b.x && a.y === b.y`. The same holds for data enums, lists and Options of a struct
+  ([conditions](language-statements.md#conditions)).
 - A struct cannot contain itself.
+- Generic structs (`interface Pair<T>`, `type Pair<T> = { … }`) and intersection types (`type B = A & { … }`) are
+  refused; write the struct out, or extend it ([below](#structs-that-extend-others)).
+
+### Structs that extend others
+
+```ts
+import { type Mut, type Pubkey, type u32, type u64, type u8 } from "typesol";
+
+export interface Base {
+  id: u32;
+  owner: Pubkey;
+}
+
+export type Tagged = { tag: u8 };
+
+// Fields, in this order: id, owner (Base's), tag (Tagged's), then qty.
+export interface Item extends Base, Tagged {
+  qty: u64;
+}
+
+export interface Shelf {
+  base: Base;
+  item: Item;
+}
+
+export function stock(shelf: Mut<Shelf>, qty: u64): void {
+  shelf.item = { ...shelf.base, tag: 1n, qty }; // a parent's fields, then the child's own
+  shelf.base = { ...shelf.item }; // a child's copy of the parent's fields
+}
+```
+
+- `interface B extends A, C { … }` (with `A` and `C` structs of the program, interfaces or object types) has A's fields,
+  then C's, then its own, in that order: that is its layout in account data, arguments and events, and its order in
+  the IDL. In the fixed layout growable `Vec`s still go last ([fixed layout](#structs)); a `BigVec` must stay the last
+  field, so a struct cannot extend one that ends in a `BigVec` and add fields.
+- A field in two parents is one field when it has the same type in both (`C.a and A.a have different types; B cannot
+  extend both` otherwise). A struct cannot declare an inherited field again, extend a generic type, a data enum or an
+  account group, or extend the same struct twice. Doc tags (`@layout`, `@discriminator`) are each struct's own.
+- A `B` is not passed or assigned where an `A` is expected (`a Child is not used as its parent Base (TypeSOL copies
+  structs where JavaScript shares the object): …`): JavaScript would pass the object itself, extra fields and all,
+  which TypeSOL, copying structs, could not reproduce. Write the parent's copy as a spread, `{ ...child }`, or field by
+  field.
+
+### Spreads in struct literals
+
+- `{ ...p, x: 1n }` and `{ x: 1n, ...p }` build a struct from p's fields and the entries given: entries run left to
+  right, each once, and a later one overwrites an earlier one, as in JavaScript. `...p` reads p's fields at its place,
+  so an entry after it that changes p (a helper writing the account) does not change what was copied, and an entry
+  before it does.
+- p is a struct place (a local, a field, a list element, a helper's struct parameter) or a struct account; of the
+  literal's type, of a struct the literal's type extends (its fields are copied, the rest are given), or of one that
+  extends it (the literal's fields are copied from it).
+- A spread copies as assignment does ([copies and references](language-statements.md#copies-and-references)). For
+  scalars, strings and Options of scalars that is JavaScript's result. A field holding a struct, list or data enum
+  would be shared by JavaScript between p and the new value, so it must be given after the spread:
+  `{ ...p, pos: { ...p.pos } }` is a copy in JavaScript too, while `{ ...p }` alone is refused (`...p would copy pos,
+  a Point: JavaScript shares that object between the two values, TypeSOL copies it; give pos after the spread …`).
+- `acct.p = { ...acct.p, x: 1n }` reads the old fields: the new value is built before it is stored.
+- Spreads are for struct literals of a known struct type. In `emit<T>(…)`, a data enum literal, a list literal or a
+  built-in's object argument they are refused.
 
 ### File-local structs
 
@@ -340,6 +409,7 @@ export function bid(auction: Mut<Auction>, amount: u64, cap: Option<u64>): void 
 ```
 
 - `Option<T>` (or `T | null`) is a value or `null`. Compare with `=== null` / `!== null`; TypeScript narrows it.
+  Two Options of a struct are not compared with `===` (refused): check each against `null`, then compare fields.
 - Using an empty option where a value is needed fails with 5108; `x!` is the value, or 5108.
 - `a ?? b` takes `b` only when `a` is empty, and evaluates `b` only then; the result is an Option when `b` can be null.
 - `===` between options, or with a value, follows JavaScript: `null === null`, and an empty option never equals a
@@ -454,8 +524,8 @@ own PDA must sign, which only its `executeTransaction` does, for a transaction e
   - Setting one up costs about the same at any size: `fixedVec([])` of 1280 bytes is about 10 CU (the free slots are
     zeroed by the memset syscall, the elements written in place, also as a struct literal's field).
 - **Size limit.** One list holds at most 2 KiB of elements (the FixedVec's u32 length aside: `FixedVec<u32, 512>`
-  fits). The 4 KiB stack frame is shared with the rest of the function, and a frame that overflows is reported with
-  its biggest locals; a bigger list is a compile error naming its size. [`@heap`](#heap-values) moves one to the heap.
+  fits). The 4 KiB stack frame (on SBPF v1 and v2, at most 32,767 bytes) is shared with the rest of the function, and
+  a frame that overflows is reported with its biggest locals; a bigger list is a compile error naming its size. [`@heap`](#heap-values) moves one to the heap.
 - A `FixedVec<u8, N>` is also a byte buffer: `pushLE`, `pushKey`, `pushBorsh`, `setLE`, `truncate`
   ([byte builders](language-native.md#byte-strings-built-by-hand)).
 
@@ -591,6 +661,8 @@ Locals live on the stack. These live on the heap (32 KiB by default;
 - strings built at run time (5110 when the heap is full);
 - a `@layout borsh` struct's `Vec` fields while the instruction runs;
 - the CPI scratch lists of a program that declares `MAX_ACCOUNTS`;
+- a list or struct local of an instruction that the build moved there because the program did not fit the stack
+  ([Memory](language-basics.md#memory-stack-and-heap)), as it moves a helper's struct result the instruction holds;
 - a list or struct local marked `/** @heap */`:
 
 ```ts
@@ -606,6 +678,9 @@ export function collect(n: u8): void {
 
 `/** @heap */` on an instruction's list or struct local keeps it on the heap instead of the stack: one allocation per
 declaration, reused when a loop declares it again, up to the heap's size, for about 18 CU. Not in helpers, which may
-run many times while the heap is never freed.
+run many times while the heap is never freed. A local the build moves to the heap to fit the stack is handled the same
+way (one allocation per declaration, reused by a loop; for a helper's struct result, one per call site), and only while
+the instruction's `@heap` and moved locals together fit in the heap; the note gives its bytes. `/** @stack */` on a
+list or struct local (or on `const r = helper(…)` returning a struct) keeps it off the heap; a local is not both.
 
 **Next:** [Statements and functions](language-statements.md): which TypeScript is TypeSOL.

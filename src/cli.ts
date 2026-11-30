@@ -15,6 +15,7 @@ import {
   generate,
   MEASURED_HOSTS,
   SBPF_VERSIONS,
+  stackNotes,
   toolchainDifferences,
   verifyBinary,
   type BuildManifest,
@@ -111,6 +112,26 @@ const DOCKER_HELP = [
   "--release-record <file>  the releases/<v>.json to check that version's tarball against (default: this package's, else the repository's)",
 ].join("\n  ");
 const DOCKER_OPTIONS = { docker: { type: "boolean" }, "typesol-version": { type: "string" }, "release-record": { type: "string" } } as const;
+const STACK_AUTO_HELP = [
+  "--stack-auto on|off  on (the default): a program that does not fit the stack is laid out another way when it can (statements",
+  "                     scoped, helpers kept out of line, an instruction's large locals on the heap), each step printed as a note",
+  "                     and recorded in <name>.build.json; off: such a build fails (as const STACK_AUTO = false does)",
+].join("\n  ");
+
+/** --stack-auto: undefined (the default, on), true or false. */
+function stackAutoOf(v: Record<string, unknown>): boolean | undefined {
+  const s = v["stack-auto"] as string | undefined;
+  if (s === undefined) return undefined;
+  if (s !== "on" && s !== "off") throw new UsageError("--stack-auto must be on or off");
+  if (v.docker && s === "off")
+    throw new UsageError("--stack-auto off applies to local builds: for a container build, write const STACK_AUTO = false in the program");
+  return s === "on";
+}
+
+/** The notes of a build that did not fit the stack as written (see stackNotes), one line each. */
+function logStackNotes(manifest: Pick<BuildManifest, "stack" | "sbpf">, indent = "  "): void {
+  if (manifest.stack) for (const n of stackNotes(manifest.stack, manifest.sbpf)) log(`${indent}note: ${n}`);
+}
 
 interface Command {
   usage: string;
@@ -194,12 +215,13 @@ const COMMANDS: Record<string, Command> = {
   },
   build: {
     usage:
-      "typesol build [<program>…] [--sbpf v0|v1|v2] [--profile] [--toolchain-strict] [--docker [--typesol-version <v>] [--release-record <file>]]\n  typesol build <program.ts> [--out <dir>] [--program-id <keypair.json>] [--sbpf …] [--profile] [--toolchain-strict] [--docker …]",
+      "typesol build [<program>…] [--sbpf v0|v1|v2] [--profile] [--stack-auto on|off] [--toolchain-strict] [--docker [--typesol-version <v>] [--release-record <file>]]\n  typesol build <program.ts> [--out <dir>] [--program-id <keypair.json>] [--sbpf …] [--profile] [--stack-auto on|off] [--toolchain-strict] [--docker …]",
     help: [
       `In a project (${CONFIG}): build every program, or the ones named, into <out>/<name>/ (.so, IDL .json, .client.ts, .c, .build.json).`,
       "Outside a project, or with a .ts file: build that file (its keypair is created next to the output if needed).",
       SBPF,
       "--profile            log a marker and the remaining compute units before every statement (for `typesol profile`; not for release)",
+      STACK_AUTO_HELP,
       TOOLCHAIN_STRICT,
       DOCKER_HELP,
       "--quiet              no banner",
@@ -207,6 +229,7 @@ const COMMANDS: Record<string, Command> = {
     options: {
       sbpf: { type: "string" },
       profile: { type: "boolean" },
+      "stack-auto": { type: "string" },
       out: { type: "string" },
       "program-id": { type: "string" },
       quiet: { type: "boolean" },
@@ -217,6 +240,7 @@ const COMMANDS: Record<string, Command> = {
       if (v["toolchain-strict"]) setToolchainStrict();
       const sbpf = sbpfOf(v);
       const profile = !!v.profile;
+      const stackAuto = stackAutoOf(v);
       const ws = findWorkspace(process.cwd());
       const file = args.length === 1 && args[0].endsWith(".ts") ? args[0] : undefined;
       // A .ts that is one of the project's programs builds as that program (same keypair, output and settings).
@@ -247,14 +271,17 @@ const COMMANDS: Record<string, Command> = {
             log(
               `  ${j.paths.name.padEnd(12)} ${j.address}${j.created ? " (new keypair)" : j.keyless ? " (no keypair here: deploying needs it)" : ""}  ${path.relative(process.cwd(), r.soPath)}`,
             );
+            logStackNotes(r.manifest, "    ");
           });
           log(containerLine(image));
           return 0;
         }
-        for (const b of buildWorkspace(ws, inProject ? [inProject] : names(ws, args), { sbpf, profile }))
+        for (const b of buildWorkspace(ws, inProject ? [inProject] : names(ws, args), { sbpf, profile, stackAuto })) {
           log(
             `  ${b.paths.name.padEnd(12)} ${b.address}${b.created ? " (new keypair)" : b.keyless ? " (no keypair here: deploying needs it)" : ""}  ${path.relative(process.cwd(), b.result.soPath)}`,
           );
+          logStackNotes(b.result.manifest, "    ");
+        }
         return 0;
       }
       if (!file)
@@ -276,13 +303,13 @@ const COMMANDS: Record<string, Command> = {
       const image = v.docker ? await buildImage(v, ws?.root) : undefined;
       mkdirSync(path.dirname(keyFile), { recursive: true });
       const { address, created } = loadOrCreateKeypair(keyFile);
-      let res: Pick<BuildResult, "soPath" | "idlPath" | "manifestPath">;
+      let res: Pick<BuildResult, "soPath" | "idlPath" | "manifestPath" | "manifest">;
       if (image) {
         // The container sees the entry's directory: the program and the files it imports from there.
         const [r] = containerBuild(image, path.dirname(path.resolve(file)), [{ entry: file, outDir, address, sbpf: sbpf ?? "v0", profile }]);
-        res = { soPath: r!.soPath, idlPath: path.join(outDir, `${name}.json`), manifestPath: r!.manifestPath };
+        res = { soPath: r!.soPath, idlPath: path.join(outDir, `${name}.json`), manifestPath: r!.manifestPath, manifest: r!.manifest };
       } else {
-        const local = build(file, outDir, address, { sbpf: sbpf ?? "v0", profile });
+        const local = build(file, outDir, address, { sbpf: sbpf ?? "v0", profile, stackAuto });
         writeClient(local.idl, path.join(outDir, `${name}.client.ts`));
         res = local;
       }
@@ -292,6 +319,7 @@ const COMMANDS: Record<string, Command> = {
       log(`  idl       ${res.idlPath}`);
       log(`  client    ${path.join(outDir, `${name}.client.ts`)}`);
       log(`  manifest  ${res.manifestPath}`);
+      logStackNotes(res.manifest);
       log(`\n  deploy:   solana program deploy ${shellQuote(res.soPath)} --program-id ${shellQuote(keyFile)}`);
       if (image) log(containerLine(image));
       return 0;
@@ -648,6 +676,8 @@ const COMMANDS: Record<string, Command> = {
         deployedPath ??
         `${onChain!.address} (${onChain!.info.dataAccount === onChain!.address ? "" : `data ${onChain!.info.dataAccount}, `}loader ${onChain!.info.loader})`;
       log(same ? `  match     ${rebuilt.binary} (sbpf ${sbpf})` : `  MISMATCH  ${what} is not what ${entry} builds to (${rebuilt.binary}, sbpf ${sbpf})`);
+      // A program that did not fit the stack as written: the rebuild laid it out the same way, step by step.
+      logStackNotes(rebuilt);
       if (same && image && root) for (const line of verifiedLines({ what, entry, root, rebuilt, image, args, v })) log(line);
       if (!same) for (const line of toolchainHint(rebuilt, known, !!v.manifest)) log(line);
       if (!onChain) return same ? 0 : 3;

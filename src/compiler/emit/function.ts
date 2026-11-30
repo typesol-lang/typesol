@@ -15,13 +15,64 @@ import {
   typeName,
 } from "../model.js";
 import { borshIdentical, borshMinSize } from "./borsh.js";
-import { BOOL, accountLimit, ATA_PROGRAM_BYTES, cBytes, cString, optC, fieldC, storageDecl, helperSignature, emptySizeC, vecLenCheck } from "./shared.js";
+import {
+  BOOL,
+  accountLimit,
+  ATA_PROGRAM_BYTES,
+  cBytes,
+  cString,
+  optC,
+  fixedVecC,
+  fieldC,
+  storageDecl,
+  helperSignature,
+  emptySizeC,
+  vecLenCheck,
+  fitSuffix,
+} from "./shared.js";
 import { StatementEmitter } from "./statements.js";
+import { settleScopes } from "./outline.js";
 /**
  * One instruction or helper as a C function: the instruction prologue (account checks, constraints and
  * argument decoding), the body, and the epilogue.
  */
 export class FunctionEmitter extends StatementEmitter {
+  /** The C types of the program's structs and data enums with no pointer field (settleScopes). */
+  private pointerFreeStructs(): Set<string> {
+    const seen = new Map<string, boolean>();
+    const free = (t: FieldType): boolean => {
+      switch (t.kind) {
+        case "string":
+          return false;
+        case "array":
+          return free(t.elem);
+        case "option":
+          return free(t.inner as FieldType);
+        case "vec":
+          return !t.heap && free(t.elem);
+        case "struct":
+        case "dataEnum": {
+          const key = `${t.kind}:${t.name}`;
+          if (!seen.has(key)) {
+            seen.set(key, false); // a cycle has no C layout anyway
+            const fields = t.kind === "struct" ? this.model.structs.get(t.name)?.fields : this.model.dataEnums.get(t.name)?.variants.flatMap((v) => v.fields);
+            seen.set(key, !!fields && fields.every((f) => free(f.type)));
+          }
+          return seen.get(key)!;
+        }
+        default:
+          return true;
+      }
+    };
+    const out = new Set<string>();
+    for (const s of this.model.structs.values()) if (s.size !== undefined && free({ kind: "struct", name: s.name })) out.add(`TSS_${s.name}`);
+    for (const e of this.model.dataEnums.values()) if (free({ kind: "dataEnum", name: e.name })) out.add(`TSE_${e.name}`);
+    for (const inner of this.model.options.values()) if (free({ kind: "option", inner })) out.add(optC(inner));
+    for (const cap of this.model.fstrings) out.add(`TS_FStr${cap}`);
+    for (const t of this.model.localVecs.values()) if (t.cap !== undefined && free(t)) out.add(fixedVecC(t));
+    return out;
+  }
+
   emitHelper(): string {
     const h = this.helper!;
     this.scopes = [new Map()];
@@ -34,7 +85,8 @@ export class FunctionEmitter extends StatementEmitter {
     for (const stmt of h.statements) this.reporter.guard(() => this.statement(stmt));
     // A helper with a result must return one; falling off the end would leave it unset.
     const end = h.returns ? `  TS_FAIL(TS_ERR_NO_RETURN, "TypeSOL: ${h.display} ended without returning a value");` : `  return SUCCESS;`;
-    return [...this.outlinedLoops, `${helperSignature(h)} {`, ...this.hoisted, ...this.lines, end, `}`].join("\n");
+    const text = [...this.outlinedLoops, `${helperSignature(h, this.stack.noinline)} {`, ...this.hoisted, ...this.lines, end, `}`].join("\n");
+    return this.scopeTemps ? settleScopes(text, this.pointerFreeStructs()) : text;
   }
 
   emitInstruction(): string {
@@ -107,7 +159,7 @@ export class FunctionEmitter extends StatementEmitter {
         head.push(
           `  uint8_t eb_${a.name};`,
           `  SolPubkey ek_${a.name};`,
-          `  { SolSignerSeed s = {(const uint8_t *)"__event_authority", 17}; if (ts_find_pda(&s, 1, params->program_id, &ek_${a.name}, &eb_${a.name}) != SUCCESS) TS_FAIL(TS_ERR_SEEDS, "TypeSOL: no event authority"); }`,
+          `  { SolSignerSeed s = {(const uint8_t *)"__event_authority", 17}; if (ts_find_pda_fit(&s, 1, params->program_id, &ek_${a.name}, &eb_${a.name}) != SUCCESS) TS_FAIL(TS_ERR_SEEDS, "TypeSOL: no event authority"); }`,
         );
       else if (k.kind === "eventAuthority")
         head.push(`  uint8_t eb_${a.name};`, `  TS_TRY(ts_check_event_authority(${v}, params->program_id, &eb_${a.name}));`);
@@ -517,7 +569,8 @@ export class FunctionEmitter extends StatementEmitter {
     // The Clock cache is declared first: a constraint (in the head) may read the Clock before the body does.
     const clock = this.hoisted.filter((l) => l.includes("ts_clk_ok"));
     const hoisted = this.hoisted.filter((l) => !clock.includes(l));
-    return [...this.outlinedLoops, head[0]!, ...clock, ...head.slice(1), ...hoisted, ...this.lines, ...end, `}`].join("\n");
+    const text = [...this.outlinedLoops, head[0]!, ...clock, ...head.slice(1), ...hoisted, ...this.lines, ...end, `}`].join("\n");
+    return this.scopeTemps ? settleScopes(text, this.pointerFreeStructs()) : text;
   }
 
   /**
@@ -787,6 +840,9 @@ export class FunctionEmitter extends StatementEmitter {
     const c = a.constraints;
     const parts: string[] = [];
     const idl: IdlSeed[] = [];
+    // Every seed's length known here (only a string argument's is not; the count was checked when the seeds were
+    // read): the derivation leaves out the run-time check of the limits.
+    let fit = true;
     for (const named of c.seeds!.names) {
       // "@name" refers to an account parameter (its key) or an argument (its bytes); anything else is a literal.
       // "@name:be" takes an integer's bytes most significant first (Rust's `to_be_bytes()`).
@@ -831,8 +887,10 @@ export class FunctionEmitter extends StatementEmitter {
         const t = arg.type;
         if (t.kind === "int") parts.push(intSeed(`arg_${n}`, scalarSize(t)));
         else if (notInt()) return out;
-        else if (t.kind === "string") parts.push(`{arg_${n}.ptr, arg_${n}.len}`);
-        else if (t.kind === "pubkey") parts.push(`{(const uint8_t *)&arg_${n}, 32}`);
+        else if (t.kind === "string") {
+          parts.push(`{arg_${n}.ptr, arg_${n}.len}`);
+          fit = false;
+        } else if (t.kind === "pubkey") parts.push(`{(const uint8_t *)&arg_${n}, 32}`);
         else if (t.kind === "enum") parts.push(`{(const uint8_t *)&arg_${n}, ${scalarSize(t)}}`);
         else this.reporter.fail(a.node, `Seeds: argument "${n}" of type ${typeName(t)} cannot be a seed`);
         idl.push({
@@ -870,13 +928,13 @@ export class FunctionEmitter extends StatementEmitter {
       // The account's own bump field, or "@acct.field": one stored in another struct account.
       const bump = c.seeds!.bump.startsWith("@") ? `d_${c.seeds!.bump.slice(1).replace(".", "->")}` : `d_${a.name}->${c.seeds!.bump}`;
       out.push(`  ${seeds}[${parts.length}] = (SolSignerSeed){&${bump}, 1};`);
-      out.push(`  TS_TRY(ts_require_pda(a_${a.name}, ${seeds}, ${parts.length + 1}, ${program}));`);
+      out.push(`  TS_TRY(ts_require_pda${fitSuffix({ fit })}(a_${a.name}, ${seeds}, ${parts.length + 1}, ${program}));`);
       this.bumps.set(a.name, bump);
     } else {
       bumpDecls.push(`  uint8_t sb_${a.name}; (void)sb_${a.name};`);
       out.push(`  { SolPubkey pda_${a.name};`);
       out.push(
-        `    if (ts_find_pda(${seeds}, ${parts.length}, ${program}, &pda_${a.name}, &sb_${a.name}) != SUCCESS || !ts_key_eq(&pda_${a.name}, &a_${a.name}->key)) TS_FAIL(TS_ERR_SEEDS, "TypeSOL: ${a.name} is not the expected PDA"); }`,
+        `    if (ts_find_pda${fitSuffix({ fit })}(${seeds}, ${parts.length}, ${program}, &pda_${a.name}, &sb_${a.name}) != SUCCESS || !ts_key_eq(&pda_${a.name}, &a_${a.name}->key)) TS_FAIL(TS_ERR_SEEDS, "TypeSOL: ${a.name} is not the expected PDA"); }`,
       );
       this.bumps.set(a.name, `sb_${a.name}`);
     }

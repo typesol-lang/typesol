@@ -6,6 +6,142 @@ codes, and says so here.
 
 ## Unreleased
 
+Fixes of programs that built but computed wrong results, or failed the build with a crash instead of a message, and
+three runtime changes that cost fewer compute units. The fixes alone leave every program that still builds at the same
+bytes; some programs that built before are now refused, because their binaries were wrong. The runtime changes (the
+base58 text of keys, the seed-limit check, the bump search) change binaries: all 22 programs of
+test/golden/binaries.json build differently, from 896 bytes smaller (Marginfi) to 1,712 bytes larger (Phoenix, which
+puts keys in its log lines, as the two Raydium AMMs do), and their tests pass. Error codes and their order are
+unchanged.
+
+- A `Pubkey` or `Hash` in a template string (`` `${key}` ``, so also in `` log(`…${key}`) ``) costs about 460 fewer
+  compute units per key: an instruction logging one random key went from 1,393 to 933 CU, and the official examples'
+  `create_system_account`, `set_favorites` and `create_token_mint` from 4,074 to 3,614, 6,514 to 6,051 and 41,110 to
+  40,646 (`transfer_tokens`, three keys: 8,390 to 7,018). The runtime wrote the base58 text by long division, a 64-bit
+  division per remaining 32-bit limb for every five digits; it now converts the eight limbs at once, multiplying them
+  by a table of constants (each limb's weight written in base 58^5) and carrying, as Firedancer's encoder does. A key
+  whose first 20 bytes are zero (below 2^96) keeps a long division over its last 12, which is cheaper there, and the
+  zero key (the System Program's address) is written directly, so every key measured costs less than before (one key
+  with 0, 1, 2, 3, 4, 5, 6, 8, 12 or 16 leading zero bytes: 895 to 982 CU against 1,007 to 1,393; with 20, 24, 28 or
+  31: 719 to 761 against 726 to 899; the zero key: 193 against 598). The text is the same for every key:
+  test/language/base58.test.ts compares a program's log lines with a reference and @solana/kit's codec on edge cases
+  (zero, all 0xff, 1 to 32 leading zero bytes, powers of 2 and of 58 and their neighbours) and on 20,000 seeded random
+  keys, one in eight with leading zero bytes. `log(key)` (the `sol_log_pubkey` syscall) is unchanged. A program that
+  puts keys in strings is 1.6 to 1.8 KB larger (the table and the two paths).
+- The run-time check of Solana's seed limits (each seed at most 32 bytes, at most 16 seeds with the bump) is left out
+  of a derivation whose seed list cannot exceed them: every seed's length is known at compile time (keys, integers,
+  enums, `bigEndian`, string literals and constants), and the count was already checked by the compiler.
+  `findProgramAddress`, `findProgramAddressBump`, `findProgramAddressWithBump`, `createProgramAddress`, `requirePda`,
+  `Seeds<…>` and the event-authority check use the runtime's unchecked forms for such lists (`ts_find_pda_fit`,
+  `ts_create_pda_address_fit`, `ts_require_pda_fit`). `create`, `createIfNeeded`, `createPda` and the token creates,
+  one copy each in a program, leave it out when every list the program passes them is such a list (the generated C
+  defines `TS_PDA_SEEDS_FIT`). The runtime's own derivations (associated token accounts, Metaplex metadata and
+  editions, ProgramData, the event authority, the extra-account-metas list) leave it out too. A list with a `string`
+  value keeps the check exactly where it was, and a seed over 32 bytes still fails with 2006
+  (test/language/seed-limits.test.ts). A few compute units per derivation: `increment_page_visits` 481 to 449,
+  `close_user` 712 to 686, `counter.initialize` 1,856 to 1,852.
+- The canonical-bump search tries the bumps 255 down to 1, as `sol_try_find_program_address` and
+  `Pubkey::find_program_address` do (Agave's loop runs 255 times from bump 255); it went on to bump 0. Seeds whose
+  bumps 255 to 1 all give points on the curve (a chance of about 2^-255 per list) now have no address, as on Solana:
+  `findProgramAddress` and its forms fail with 2006, and so do `create` and `Seeds<…>` for any account passed, where
+  TypeSOL found bump 0 and an address Solana's derivation never gives. test/language/pda-search.test.ts runs the
+  search with the hash and curve syscalls replaced, so that it chooses which bumps give an address.
+
+- SBPF v0: a call that passes arguments on the stack past a full frame is refused. A helper call with more than 5
+  arguments in C puts the rest on the stack, after the caller's locals; with the caller's frame at the 4 KiB limit
+  they overwrote the caller's own values. clang's SBF backend printed "A function call in method … overwrites values in
+  the frame" (or "Stack offset of N exceeded max offset of M") and still built, and the build discarded that output: an
+  affected program ran and returned wrong values (one test program returned 0x2048 where 0x32 is right). The build now
+  fails on these messages, naming the instruction or helper and the helpers it calls with arguments on the stack, with
+  what to do (docs/troubleshooting.md). A program that printed the message but happened to compute the right result is
+  refused too.
+- SBPF v1 and v2: a function whose stack frame is over 32,767 bytes is refused. Frames are sized per function there, but
+  a load or store reaches its slot with a signed 16-bit offset, and clang encodes a larger offset wrapped (+34,284 as
+  -31,252) without a message: an affected program built silently and read and wrote the wrong memory (two test
+  programs with frames of 36,288 and 40,384 bytes returned wrong sums). The build now applies clang's frame check at
+  32,767 bytes on v1 and v2, with its own message. A program with a frame between 32,768 and about 34,300 bytes that
+  happened to run correctly is now refused as well; that is intended, as its offsets are past the encodable range.
+- SBPF v1 and v2: a program whose deepest call path needs more than 256 KiB of stack is refused. All the frames of a
+  call path share one 256 KiB stack, and past it the program failed at run time with an access violation (a chain of
+  frames totalling 265,024 bytes failed; 244,800 ran). After linking, the build now measures the deepest path from the
+  program's own instructions (its calls and the frame each function reserves, so a helper clang inlined counts in its
+  caller, and the helpers it calls stay on the path) and refuses one over 262,144 bytes, listing the path with each
+  function's frame. An indirect call, which TypeSOL does not generate, would make the path unmeasurable; such a program
+  is refused with a request to report it.
+- Added: a program that does not fit the stack (any of the three refusals above, or a v0 frame over 4 KiB) is laid out
+  another way by the build before it gives up, in a fixed order, measuring with clang after each step: (1) the
+  statements of the function that does not fit, and of the helpers inlined into it, get C blocks of their own, so clang
+  can give the temporaries of different statements one slot (three struct literals assigned to account fields went
+  from a 4,352-byte frame to 1,472); (2) helpers inlined into it are kept out of line, as `@noinline` would, largest
+  frame first, never one that takes a function or is marked `/** @inline */` (about 10 compute units per call);
+  (3) in an instruction, its largest list and struct locals, and the struct results of helpers it holds, go on the
+  heap, as `@heap` would put them (one allocation per declaration or call site, reused by a loop; about 17 compute
+  units each), while the instruction's heap locals together fit in the heap, never one marked `/** @stack */`. Each
+  step is printed as a note and recorded in `<name>.build.json` (`stack`: the actions in order, and the frames before
+  and after); `typesol verify` takes the same steps from the same sources. When none is enough, the error is the one
+  the build gave before, with a line saying what was tried. `const STACK_AUTO = false` in the program, or
+  `typesol build --stack-auto off`, turns it off. A program that fits is not touched: none of this runs for it, its C
+  and binary are the same as before, and its manifest has no `stack` field (docs/language-basics.md, "Memory").
+- The documentation said the stack limit "does not apply" on SBPF v1 and v2. It now says that the 4 KiB per-function
+  limit is lifted there, but a frame holds at most 32,767 bytes and the whole stack 256 KiB (docs/language-basics.md,
+  docs/troubleshooting.md, docs/language-statements.md, docs/language-types.md).
+- `===`, `!==`, `==` and `!=` on two structs, data enums, lists, Options of a struct or accounts are refused. They
+  compiled to a comparison of C pointers, so they tested where the two values were held, not what they held; and the
+  compiler copies such values where JavaScript would pass the same object (a helper's struct parameter, a local declared
+  with its type), so the answer could differ from JavaScript's: `same(h, h.p, h.p)` with `return p === q` gave false
+  where JavaScript gives true. Each is now a compile error that says what to compare instead (the fields, `.kind`,
+  `.length` and the elements, `.key`). Comparisons of integers, booleans, enums, `Pubkey`s, strings and Options of those,
+  and of an Option with `null`, are unchanged (docs/language-statements.md, "What is refused").
+- `declare function` and overload signatures on a helper crashed the compiler (`TypeError: Cannot read properties of
+  undefined (reading 'kind')`). Both are now refused with a message: a declared function has no body to compile, and
+  overloads are to be written as one function with an `Option<T>` parameter for an argument that may be left out.
+- `s += x` on a local string read `s` after `x` ran. When `x` assigned `s` (through a closure it called), the result was
+  built from the new value: with `s = "A"` and `f` setting `s` to `"B"` and returning `"C"`, `s += f()` gave `BC` where
+  JavaScript gives `AC`, and `` s += `[${f()}]` `` gave `B[C]` for `A[C]`. The value of `s` from before the right side
+  ran is now the one appended to. The generated C is unchanged when the right side does not write `s`. Account text
+  (`FixedString` fields) and `s = s + x` already read the left side first.
+- Added: `type Point = { x: u64; y: u64 }` is a struct, as `interface Point { … }` is: account data, arguments, results,
+  events, helper parameters and fields of other structs. An object type with `kind: "Name"` stays a data enum of one
+  variant. Generic object types, intersection types and account groups written as object types are refused with a
+  message saying what to write.
+- Added: `interface B extends A, C { … }` with structs of the program as parents: B's fields are A's, then C's, then
+  its own, in that order (its layout and its IDL order). A field in two parents with one type is one field; differing
+  types, redeclaring an inherited field, generic parents, data enums and account groups as parents are refused. A `B`
+  is not passed or assigned where an `A` is expected (JavaScript would pass the object itself, which TypeSOL, copying
+  structs, cannot reproduce): the message says to write `{ ...b }`.
+- Added: spreads in struct literals, `{ ...p, x: 1n }` and `{ x: 1n, ...p }`, with p a struct place or struct account
+  of the literal's type, a parent of it or a child of it. Entries run left to right, each once, later ones winning, and
+  a spread reads p's fields at its place, as in JavaScript. A spread copies as assignment does; a field holding a
+  struct, list or data enum (which JavaScript would share between the two values) must be given after the spread
+  (`pos: { ...p.pos }`), else the literal is refused. Spreads in `emit<T>(…)`, data enum literals, list literals and
+  built-ins' object arguments are refused.
+- Added: labeled statements. `break label` and `continue label` on `for`, `for … of`, `while` and `do … while` at any
+  depth, and `break label` out of a labeled block, as in JavaScript (a `for`'s update runs on `continue label`). A label
+  on any other statement, and two labels on one, are refused. A `loadAccountMut` view held by a loop the jump leaves is
+  dropped first, as at the end of that loop's pass.
+- Added: `x ||= v` and `x &&= v` on booleans and `x ??= v` on Options (also of a struct), wherever `x = v` is accepted:
+  the place is found once and `v` runs, and is written, only when JavaScript would run it. On other types they are
+  refused, with the `if` to write instead.
+- A `const c: Action = cond ? { kind: "A", … } : { kind: "B" }` local of a data enum compiles (it was refused with
+  "expected a Action"), and a lone `;` statement is accepted.
+- Messages: the first error now names the construct and what to write for type forms TypeSOL does not have (unions of
+  types or literals, `Readonly<T>`, `Pick<…>` and the other utility types, `keyof`, `typeof` and indexed access in a
+  type, type predicates, function-typed fields), nested `function` declarations, `x++` and `x += …` used as values,
+  `void`, `new`, `debugger`, `satisfies` on an object literal, `this`, `f.call(…)`, a function called where it is
+  written, one instruction calling another, `for … of` over a string, a string's `.length` used as a `u64`, `let` on a
+  struct, spreads in list literals, re-exports and export lists, and generic helpers whose type parameter cannot be
+  inferred. The errors that only followed from a first one (a call of the refused nested function, uses of a refused
+  local, a parameter naming a struct whose declaration failed) are no longer reported.
+- Fixed: a plain `break` out of a loop whose body held a `loadAccountMut` view left the view's claim in place, so
+  loading the same account again after the loop failed with 2040 (JavaScript has no such failure). The claim is now
+  dropped before the `break`, as the end of a pass drops it. Programs without such a loop build to the same C.
+- Fixed: a `return` from inside such a loop in a helper or a closure left the claim in place too, so the caller
+  failed with 2040 when it loaded the same account again. The views of every loop the `return` leaves are now dropped
+  before it (a `return` of an instruction needs nothing: no code of it runs after). Programs without such a return
+  build to the same C.
+- Programs that built before build to the same C: the generated C of the 263 programs under examples/, showcase/ and
+  test/fixtures that build is byte-identical before and after these changes (scripts/codegen-snapshot.ts).
+
 ## 0.50.0 — 2026-11-26
 
 A minor release: it adds a port of Percolator v16 (all 50 instructions of aeyakovenko/percolator-prog at 7b110913,

@@ -174,17 +174,19 @@ const REFUSED: [example: string, program: string, stable: string][] = [
   ["n = 3n;", body("n = 3n;"), "cannot be reassigned"],
   ["p.x = 3n;", `${H}export function f(p: Point): void { p.x = 3n; }`, "instruction arguments are read-only"],
   ["for (const k in b) {}", body("for (const k in b) {}"), "for … in is not supported"],
-  ["outer: for (…) { break outer; }", body("outer: for (let i = 0n; i < n; i++) { break outer; }"), "LabeledStatement is not supported"],
+  ["done: if (n > 1n) { break done; }", body("done: if (n > 1n) { break done; }"), "a label goes on a loop or a block"],
+  ["b.value ||= n;", body("b.value ||= n;"), "||= works on booleans; on u64 JavaScript would test for 0n"],
+  ["b.value ??= n;", body("b.value ??= n;"), "??= needs an Option on the left (u64 is never null)"],
   ['if (n) log("x");', body('if (n) log("x");'), "expected boolean, got u64"],
   ["b.value = b.xs[0];", body("b.value = b.xs[0];"), "indexing with [ ] is not supported"],
   ["const a = [1n, 2n];", body("const a = [1n, 2n];"), "arrays are only allowed inline"],
   ["const o = { a: 1n };", body("const o = { a: 1n };"), "an object literal needs a struct type here"],
-  ["const m = new Map<u64, u64>();", body("const m = new Map<u64, u64>();"), "(NewExpression) is not supported"],
+  ["const m = new Map<u64, u64>();", body("const m = new Map<u64, u64>();"), "new is not supported: a program has no Map or Set"],
   ["const t = typeof n;", body("const tt = typeof n;"), "typeof is not supported at run time"],
   ["const k = delete b.value;", body("const k = delete b.value;"), "The operand of a 'delete' operator must be optional"],
   // An operand TypeScript accepts reaches TypeSOL's own refusal, which the row quotes too.
   ["const k = delete b.value;", body("const k = delete (b as never as { value?: u64 }).value;"), "delete is not supported"],
-  ["const v = void n;", body("const v = void n;"), "(VoidExpression) is not supported"],
+  ["const v = void n;", body("const v = void n;"), "void is not supported"],
   ["if (b instanceof Object) {}", body("if (b instanceof Object) {}"), "operator instanceof is not supported"],
   ['if ("value" in b) {}', body('if ("value" in b) {}'), "operator in is not supported"],
   ["y = (b.value = 1n, 2n);", body("let y = 0n; y = (b.value = 1n, 2n); b.value = y;"), "operator , is not supported"],
@@ -197,7 +199,31 @@ const REFUSED: [example: string, program: string, stable: string][] = [
   ["export interface O { v?: u64 }", top("export interface O { v?: u64 }"), "optional fields are not supported"],
   ["export interface G { v(): u64 }", top("export interface G { v(): u64 }"), "structs may only contain plain fields"],
   ["export enum E { A = 1, B = 2 }", top("export enum E { A = 1, B = 2 }"), "value enum members are numbered 0, 1, 2"],
-  ["function inner(x: u64): u64 { return x; }", body("function inner(x: u64): u64 { return x; }\nb.value = inner(n);"), "FunctionDeclaration is not supported"],
+  [
+    "function inner(x: u64): u64 { return x; }",
+    body("function inner(x: u64): u64 { return x; }\nb.value = inner(n);"),
+    "function declarations inside a function are not supported: write const inner = (…): T => { … } (a closure), or declare inner at the top level",
+  ],
+  ["b.value = ((v: u64): u64 => v)(n);", body("b.value = ((v: u64): u64 => v)(n);"), "a function called where it is written is not supported"],
+  ["const y = m++;", body("let m = n;\nconst y = m++;\nb.value = y;"), "m++ is a statement in TypeSOL, not a value"],
+  [
+    "export function f(x: u64 | boolean): void {}",
+    `${H}export function f(x: u64 | boolean): void {}`,
+    "union types (u64 | boolean) are not supported: a value has one type",
+  ],
+  ['type Side = "bid" | "ask";', top('type Side = "bid" | "ask";'), 'a union of literal types ("bid" | "ask") is not supported: use an enum'],
+  ["export type B = Box & { n: u64 };", top("export type B = Box & { n: u64 };"), "intersection types (Box & { n: u64 }) are not supported"],
+  ["function h(p: Readonly<Point>): u64 { … }", top("function h(p: Readonly<Point>): u64 { return p.x; }"), "Readonly<T> is not supported: write T itself"],
+  [
+    "const c: Line = { ...l, n };",
+    `${H}export interface Line { a: Point; n: u64; }\nexport function f(l: Mut<Line>, n: u64): void { const c: Line = { ...l, n }; l.n = c.n; }`,
+    "...l would copy a, a Point: JavaScript shares that object between the two values, TypeSOL copies it; give a after the spread",
+  ],
+  [
+    "c.base = c.child;",
+    `${H}export interface Base { a: u64; }\nexport interface Child extends Base { b: u64; }\nexport interface H { base: Base; child: Child; }\nexport function f(c: Mut<H>): void { c.base = c.child; }`,
+    "a Child is not used as its parent Base (TypeSOL copies structs where JavaScript shares the object)",
+  ],
   [
     "function a(x: u64): u64 { return x === 0n ? 0n : a(x - 1n); }",
     `${H}function a(x: u64): u64 { return x === 0n ? 0n : a(x - 1n); }\nexport function f(b: Mut<Box>): void { b.value = a(3n); }`,
@@ -228,6 +254,21 @@ const REFUSED: [example: string, program: string, stable: string][] = [
       "type u64, type f64,",
     ),
     "+ on an f64 is not supported: an f64 is held as its IEEE 754 bits and there is no float arithmetic",
+  ],
+  [
+    "if (p === q) {}",
+    `${H}export function f(b: Mut<Box>, p: Point, q: Point): void { if (p === q) {} }`,
+    "=== on two structs is not supported: it would compare where they are held, not their contents, and a struct passed to a helper or declared with its type is a copy; compare the fields you need (a.x === b.x && …)",
+  ],
+  [
+    "if (e === g) {}",
+    `${H}export type Ev = { kind: "A"; v: u64 } | { kind: "B" };\nexport function f(b: Mut<Box>, e: Ev, g: Ev): void { if (e === g) {} }`,
+    "=== on two data enums is not supported: it would compare where they are held, not their contents; compare .kind, then the fields of the narrowed variants",
+  ],
+  [
+    "if (u === w) {}",
+    `${H}export function f(b: Mut<Box>, u: Vec<u64>, w: Vec<u64>): void { if (u === w) {} }`,
+    "=== on two lists is not supported: it would compare where they are held, not their contents; compare .length and the elements (.get(i))",
   ],
   [
     "b.value = r.x;",
@@ -278,6 +319,12 @@ const REFUSED: [example: string, program: string, stable: string][] = [
     `import { type Hash, type Vec, merkleVerify } from "typesol";\nfunction checkProof(leaf: Hash, proof: Vec<Hash>, root: Hash): boolean {\n  return merkleVerify(leaf, proof, root);\n}\nexport function f(leaf: Hash, proof: Vec<Hash>, root: Hash): void {\n  checkProof(leaf, proof, root);\n}\n`,
     "the result of checkProof is discarded, so nothing is checked: it returns the result of merkleVerify; write require(checkProof(…), error)",
   ],
+  ["declare function ext(x: u64): u64;", top("declare function ext(x: u64): u64;"), "declare function has no body to compile"],
+  [
+    "function h(x: u64): u64;",
+    top("function h(x: u64): u64;\nfunction h(x: u64): u64 { return x; }"),
+    "overload signatures are not supported: write one function, with an Option<T> parameter",
+  ],
   [
     'export enum E { A = "a", /* @code 6100 */ B = "b" }',
     'export enum E { A = "a", /* @code 6100 */ B = "b" }\nexport function f(): void {}\n',
@@ -296,7 +343,9 @@ describe("what docs/language-statements.md says is refused, is", () => {
   const rows = [...table.matchAll(/^\| (?!Construct|---)(.*)$/gm)].map((m) => {
     const cells = m[1]!.split(/ \| /);
     const code = /^(`+)(.+?)\1/.exec(cells[1]!.trim());
-    return { example: code ? code[2]!.trim() : cells[1]!, row: m[0] };
+    // A `|` inside a cell is written `\|` in Markdown.
+    const plain = (t: string) => t.replace(/\\\|/g, "|");
+    return { example: plain(code ? code[2]!.trim() : cells[1]!), row: plain(m[0]) };
   });
 
   it("lists exactly the cases tested here", () => {

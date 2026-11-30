@@ -71,7 +71,7 @@ In file order:
 | Account checks | owner, discriminator, signer, writable, executable, address, size, uniqueness (`ts_check_*`), growable Vec lengths; `ts_owned`, the native views' owner check with its one-account cache (`TS_OWNER_CACHE`, forgotten at every CPI and owner write by `TS_OWNER_FORGET`) |
 | Little-endian IO | `ts_read_le` and friends for argument decoding and Borsh |
 | Sysvars | clock, rent (`ts_rent`, `ts_minimum_balance_of`, `ts_minimum_balance`), program data |
-| PDA | `ts_pda_hash`, `ts_create_pda_address`, `ts_find_pda` (canonical bump), `ts_require_pda` |
+| PDA | `ts_pda_hash`, `ts_create_pda_address`, `ts_find_pda` (canonical bump: 255 down to 1, as the syscall), `ts_require_pda`; their `_fit` forms, without the run-time check of the seed limits, for seed lists the compiler proved within them (`TS_PDA_SEEDS_FIT` for the account-creating helpers when every list of the program is) |
 | System program CPIs | create, assign, allocate, transfer, `ts_create_pda`, `ts_resize` / `ts_realloc`, close |
 | Token-2022 extensions | TLV walking for the extensions the language reads |
 | Metaplex Core and Bubblegum | account readers (`coreAssetOwner`, …) |

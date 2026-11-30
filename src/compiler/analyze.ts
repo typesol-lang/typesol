@@ -30,6 +30,7 @@ import {
   type ParamKind,
   type ProgramModel,
   type ScalarType,
+  type StructDecl,
   type StructDef,
   type StructField,
   type IdlMeta,
@@ -429,7 +430,7 @@ export function analyze(entry: string, files?: SourceOverrides): Analysis {
   const errors: ErrorDef[] = [];
   const functions: { node: ts.FunctionDeclaration; imports: Map<string, string> }[] = [];
   const helperNodes: HelperSource[] = [];
-  const interfaces: { decl: ts.InterfaceDeclaration; imports: Map<string, string> }[] = [];
+  const interfaces: { decl: StructDecl; imports: Map<string, string> }[] = [];
   const groups: AccountGroups = new Map();
   const aliases: { decl: ts.TypeAliasDeclaration; imports: Map<string, string> }[] = [];
   /** `type Price = u64`: plain aliases (not data enums) and the imports of the file declaring each. */
@@ -438,6 +439,8 @@ export function analyze(entry: string, files?: SourceOverrides): Analysis {
   /** Program-wide names (structs, enums, helpers) -> declaring file, for collision errors. */
   const declared = new Map<string, string>();
   let entryImports = new Map<string, string>();
+  /** The names of every interface and type alias, to tell which declarations failed (see brokenTypes). */
+  const typeDecls = new Set<string>();
 
   const isExported = (n: ts.Node) => ts.canHaveModifiers(n) && (ts.getModifiers(n) ?? []).some((m) => m.kind === ts.SyntaxKind.ExportKeyword);
   const declare = (name: ts.Identifier, file: ts.SourceFile) => {
@@ -468,18 +471,48 @@ export function analyze(entry: string, files?: SourceOverrides): Analysis {
               if (el.propertyName) reporter.fail(el, `renaming imports from TypeSOL files is not supported; import ${el.propertyName.text} as is`);
           }
         } else if (ts.isInterfaceDeclaration(stmt)) {
+          typeDecls.add(stmt.name.text);
           // A struct that is not exported is the file's own (helpers, locals): it stays out of the IDL (see
           // checkLocalStructs). An account group is part of the instructions' accounts, so it is exported.
           if (!isExported(stmt) && isAccountGroup(stmt, imports)) reporter.fail(stmt, "account groups must be exported: export interface …");
           declare(stmt.name, file);
           // An interface of accounts is an account group (Anchor's composite `#[derive(Accounts)]` field), not a struct.
+          if (isAccountGroup(stmt, imports) && stmt.heritageClauses?.length)
+            reporter.fail(
+              stmt.heritageClauses[0]!,
+              "an account group cannot extend other types: list its accounts, or hold another group as a field (inner: OtherGroup)",
+            );
           if (isAccountGroup(stmt, imports)) groups.set(stmt.name.text, { decl: stmt, imports });
           else interfaces.push({ decl: stmt, imports });
         } else if (ts.isTypeAliasDeclaration(stmt)) {
+          typeDecls.add(stmt.name.text);
           declare(stmt.name, file);
           const shape = aliasShape(stmt.type);
           if (stmt.typeParameters?.length)
-            reporter.fail(stmt, shape === "alias" ? "type aliases cannot be generic: name one type, type Price = u64" : "data enums cannot be generic");
+            reporter.fail(
+              stmt,
+              shape === "alias"
+                ? "type aliases cannot be generic: name one type, type Price = u64"
+                : shape === "struct"
+                  ? "structs cannot be generic: declare one struct per field type (type PairU64 = { a: u64; b: u64 })"
+                  : "data enums cannot be generic",
+            );
+          // `type Point = { x: u64; y: u64 }`: a struct, as `interface Point { … }` is.
+          if (shape === "struct") {
+            if (isAccountGroup(stmt, imports)) reporter.fail(stmt, `account groups are interfaces: export interface ${stmt.name.text} { … }`);
+            interfaces.push({ decl: stmt, imports });
+            return;
+          }
+          if (shape === "literals")
+            reporter.fail(
+              stmt.type,
+              `a union of literal types (${stmt.type.getText()}) is not supported: use an enum (export enum ${stmt.name.text} { … }) for named choices, or the integer type itself`,
+            );
+          if (shape === "intersection")
+            reporter.fail(
+              stmt.type,
+              `intersection types (${stmt.type.getText()}) are not supported: declare an interface that extends the named structs and adds the other fields (interface ${stmt.name.text} extends Base { … })`,
+            );
           if (shape === "mixed")
             reporter.fail(
               stmt.type,
@@ -590,6 +623,16 @@ export function analyze(entry: string, files?: SourceOverrides): Analysis {
             if (stmt.name) declare(stmt.name, file);
             functions.push({ node: stmt, imports });
           } else {
+            // A helper without a body: `declare function` (nothing to compile) or an overload signature.
+            if (!stmt.body) {
+              const declared = (ts.getModifiers(stmt) ?? []).some((m) => m.kind === ts.SyntaxKind.DeclareKeyword);
+              reporter.fail(
+                stmt,
+                declared
+                  ? "declare function has no body to compile: a program calls only the helpers it defines and TypeSOL's built-ins (another program is called with a CPI)"
+                  : "overload signatures are not supported: write one function, with an Option<T> parameter for an argument that may be left out",
+              );
+            }
             if (stmt.name) declare(stmt.name, file);
             if (stmt.name) helperNodes.push({ node: stmt, name: stmt.name.text, display: stmt.name.text, decl: stmt, imports });
           }
@@ -642,7 +685,7 @@ export function analyze(entry: string, files?: SourceOverrides): Analysis {
             if (d.type || (typeof value === "bigint" && isConstantExpression(init))) pendingConstTypes.push({ def, type: d.type, imports, init });
           }
         } else {
-          reporter.fail(stmt, unsupportedSyntax(stmt.kind, "top level"));
+          reporter.fail(stmt, unsupportedSyntax(stmt.kind, "top level", stmt));
         }
       });
     }
@@ -682,13 +725,37 @@ export function analyze(entry: string, files?: SourceOverrides): Analysis {
       c.def.type = t;
     });
   }
-  const structs = analyzeStructs(interfaces, aliases, dataEnums, reporter, scopeFor, fstrings, fixedVecs);
+  const structs = analyzeStructs(interfaces, aliases, dataEnums, reporter, scopeFor, fstrings, fixedVecs, new Set(groups.keys()));
+  brokenTypes = new Set(
+    [...typeDecls].filter((n) => !structs.has(n) && !groups.has(n) && !dataEnums.has(n) && ![...simpleAliases.keys()].some((d) => d.name.text === n)),
+  );
   // u256 is a computation type: nothing stores, sends or returns it (the IDL has no 256-bit integer).
   for (const s of structs.values())
     for (const f of s.fields)
       if (hasU256(f.type)) reporter.error(s.node ?? interfaces[0]!.decl, `${s.name}.${f.name}: u256 is for computation; store a u128 (or two u128s)`);
 
   const checker = program.getTypeChecker();
+  // `{ ...p, x: 1n }` is a struct literal's: one whose type is a struct of the program (a typed local, a field, a helper
+  // parameter, a result). Elsewhere (a built-in's object argument) the entries are read by name, which a spread hides.
+  for (const file of programFiles(program, entryPath)) {
+    const visit = (n: ts.Node): void => {
+      if (ts.isSpreadAssignment(n)) {
+        let t = checker.getContextualType(n.parent);
+        // An Option of a struct (`Point | null`): the struct.
+        if (t?.isUnion()) {
+          const some = t.types.filter((x) => !(x.flags & (ts.TypeFlags.Null | ts.TypeFlags.Undefined)));
+          t = some.length === 1 ? some[0] : undefined;
+        }
+        const sym = t?.aliasSymbol ?? t?.getSymbol();
+        const decls = sym?.declarations ?? [];
+        const s = sym && structs.get(sym.name);
+        if (!s || !decls.includes(s.node))
+          reporter.error(n, "spread (...) is supported in struct literals only (const q: Point = { ...p, x: 1n }); write this object's fields one by one");
+      }
+      ts.forEachChild(n, visit);
+    };
+    visit(file);
+  }
   // Local `const f = (…) => …` in any function body (and in those local functions): lifted to helpers.
   const locals: HelperSource[] = [];
   const taken = new Set<string>();
@@ -1198,7 +1265,8 @@ function checkLocalStructs(
   reporter: Reporter,
 ) {
   const local = (n: string) => structs.get(n)?.local === true;
-  const fix = (n: string, what: string) => `${n} is not exported, but ${what} uses it, which puts it in the IDL: export interface ${n}`;
+  const fix = (n: string, what: string) =>
+    `${n} is not exported, but ${what} uses it, which puts it in the IDL: export ${structs.get(n) && ts.isTypeAliasDeclaration(structs.get(n)!.node) ? "type" : "interface"} ${n}`;
   const named = (t: FieldType): string[] =>
     t.kind === "struct"
       ? [t.name]
@@ -1378,13 +1446,21 @@ function numericLiteralArg(node: ts.TypeNode | undefined): number | undefined {
   return Number(node.literal.text);
 }
 
+/** `kind: "Name"`: the member naming a data enum's variant. */
+function isKindTag(m: ts.PropertySignature): boolean {
+  return ts.isIdentifier(m.name) && m.name.text === "kind" && !!m.type && ts.isLiteralTypeNode(m.type) && ts.isStringLiteral(m.type.literal);
+}
+
 /**
  * What a `type X = …` declares: a data enum (object types, `{ kind: "A"; … } | { kind: "B" }`), an alias of one type
  * (`u64`, `Point`, `FixedVec<u8, 32>`, `Point | null`), or a union mixing named types, which is neither.
  */
-function aliasShape(t: ts.TypeNode): "dataEnum" | "alias" | "mixed" {
+function aliasShape(t: ts.TypeNode): "dataEnum" | "struct" | "alias" | "mixed" | "literals" | "intersection" {
   while (ts.isParenthesizedTypeNode(t)) t = t.type;
-  if (ts.isTypeLiteralNode(t)) return "dataEnum";
+  // One object type is a data enum of one variant when it names it (`kind: "Pause"`), a struct otherwise.
+  if (ts.isTypeLiteralNode(t)) return t.members.some((m) => ts.isPropertySignature(m) && isKindTag(m)) ? "dataEnum" : "struct";
+  if (ts.isIntersectionTypeNode(t)) return "intersection";
+  if (ts.isUnionTypeNode(t) && t.types.every((m) => ts.isLiteralTypeNode(m) && m.literal.kind !== ts.SyntaxKind.NullKeyword)) return "literals";
   if (!ts.isUnionTypeNode(t)) return "alias";
   const members = t.types.filter((m) => !(ts.isLiteralTypeNode(m) && m.literal.kind === ts.SyntaxKind.NullKeyword));
   if (members.every((m) => ts.isTypeLiteralNode(m))) return "dataEnum";
@@ -1528,13 +1604,14 @@ function replaceChild(parent: ts.Node, from: ts.Node, to: ts.Node): boolean {
  * collected first; sizes are computed after, rejecting cycles.
  */
 function analyzeStructs(
-  items: { decl: ts.InterfaceDeclaration; imports: Map<string, string> }[],
+  items: { decl: StructDecl; imports: Map<string, string> }[],
   aliases: { decl: ts.TypeAliasDeclaration; imports: Map<string, string> }[],
   dataEnums: Map<string, DataEnumDef>,
   reporter: Reporter,
   scopeFor: (imports: Map<string, string>) => TypeScope,
   fstrings: Set<number>,
   fixedVecs: Map<string, FieldType & { kind: "vec" }>,
+  groupNames: Set<string>,
 ): Map<string, StructDef> {
   const names = new Set(items.map((d) => d.decl.name.text));
   const enumNames = new Set(aliases.map((a) => a.decl.name.text));
@@ -1622,6 +1699,9 @@ function analyzeStructs(
     }
     if (ts.isTypeReferenceNode(node) && ts.isIdentifier(node.typeName) && names.has(node.typeName.text) && !targs.length)
       return { kind: "struct", name: node.typeName.text };
+    if (mentionsBroken(node)) reporter.bail();
+    const form = unsupportedTypeForm(node, imports);
+    if (form) reporter.fail(node, form);
     reporter.fail(
       node,
       "field type must be an integer, boolean, Pubkey, FixedArray<T, N>, FixedString<N>, FixedVec<T, N>, Vec<T>, string (events only) or another struct",
@@ -1631,11 +1711,11 @@ function analyzeStructs(
 
   // `BigVec<T>`: a u32 length, then elements to the end of the account (SPL's big_vec). Only the last field, so its
   // elements are the account's remaining bytes; T is a scalar or a fixed-size struct.
-  const bigVecField = (m: ts.PropertySignature, decl: ts.InterfaceDeclaration): FieldType => {
+  const bigVecField = (m: ts.PropertySignature, decl: StructDecl): FieldType => {
     const node = m.type as ts.TypeReferenceNode;
     const elemNode = node.typeArguments?.[0];
     if (!elemNode || node.typeArguments!.length !== 1) reporter.fail(node, "BigVec<T> takes one element type: BigVec<ValidatorStakeInfo>");
-    if (decl.members.at(-1) !== m)
+    if (structMembers(decl).at(-1) !== m)
       reporter.fail(m, `BigVec<T> must be the last field of ${decl.name.text}: its elements run to the end of the account (move it after the others)`);
     const elem = fieldType(elemNode);
     if (!isScalarField(elem) && elem.kind !== "struct")
@@ -1643,17 +1723,72 @@ function analyzeStructs(
     return { kind: "vec", elem, big: true };
   };
 
-  for (const { decl, imports: fileImports } of items) {
+  // `interface B extends A, C`: B's fields are A's, then C's, then its own, so a parent is defined before its children.
+  const byName = new Map(items.map((it) => [it.decl.name.text, it]));
+  const defining = new Set<string>();
+  const failed = new Set<string>();
+  const define = (item: { decl: StructDecl; imports: Map<string, string> }): void => {
+    const { decl, imports: fileImports } = item;
+    if (structs.has(decl.name.text) || failed.has(decl.name.text)) return;
+    if (defining.has(decl.name.text)) reporter.fail(decl.name, `struct ${decl.name.text} extends itself`);
+    defining.add(decl.name.text);
+    const saved = { scope, imports };
     scope = scopeFor(fileImports);
     imports = fileImports;
     reporter.guard(() => {
-      if (decl.typeParameters?.length || decl.heritageClauses?.length) reporter.fail(decl, "structs cannot be generic or extend other types");
+      if (decl.typeParameters?.length) reporter.fail(decl, "structs cannot be generic: declare one struct per field type");
+      // The parents' fields, in the order the extends clause names them; each parent once.
       const fields: StructField[] = [];
-      for (const m of decl.members) {
+      const members = new Map<string, ts.TypeElement>();
+      const ancestors: string[] = [];
+      const inherited = new Map<string, string>();
+      for (const clause of (ts.isInterfaceDeclaration(decl) ? decl.heritageClauses : undefined) ?? []) {
+        for (const h of clause.types) {
+          if (!ts.isIdentifier(h.expression)) reporter.fail(h, "a struct extends structs of this program by name: interface B extends A { … }");
+          const pname = h.expression.text;
+          if (h.typeArguments?.length) reporter.fail(h, `a struct cannot extend a generic type (${h.getText()}): extend structs of this program`);
+          const parent = byName.get(pname);
+          if (!parent)
+            reporter.fail(
+              h,
+              enumNames.has(pname)
+                ? `${decl.name.text} cannot extend the data enum ${pname}: a struct extends structs`
+                : groupNames.has(pname)
+                  ? `${decl.name.text} cannot extend ${pname}, an account group: a struct extends structs; hold the group as a field of an account group instead`
+                  : `${decl.name.text} extends ${pname}, which is not a struct of this program: a struct extends interfaces or object types (type ${pname} = { … }) declared in it`,
+            );
+          define(parent);
+          const p = structs.get(pname);
+          if (!p) reporter.bail(); // its own error says why
+          if (ancestors.includes(pname)) reporter.fail(h, `${decl.name.text} extends ${pname} twice`);
+          ancestors.push(pname, ...(p.ancestors ?? []).filter((a) => !ancestors.includes(a)));
+          for (const f of p.declared ? p.declared.map((n) => p.fields.find((x) => x.name === n)!) : p.fields) {
+            const prev = fields.find((x) => x.name === f.name);
+            if (prev) {
+              // `interface C extends A, B` with the same field in both: one field, if it has one type.
+              if (JSON.stringify(prev.type) !== JSON.stringify(f.type) || prev.idlBytes !== f.idlBytes || prev.idlName !== f.idlName)
+                reporter.fail(h, `${pname}.${f.name} and ${inherited.get(f.name)}.${f.name} have different types; ${decl.name.text} cannot extend both`);
+              continue;
+            }
+            // A Vec is held on the heap by a @layout borsh struct only: the child's own layout decides (below).
+            const type = f.type.kind === "vec" && f.type.heap ? (({ heap: _, ...rest }) => rest)(f.type) : f.type;
+            fields.push({ ...f, type, node: h });
+            inherited.set(f.name, pname);
+            const m = p.members.get(f.name);
+            if (m) members.set(f.name, m);
+          }
+        }
+      }
+      for (const m of structMembers(decl)) {
         if (!ts.isPropertySignature(m) || !m.type || !ts.isIdentifier(m.name)) reporter.fail(m, "structs may only contain plain fields");
         if (m.questionToken) reporter.fail(m, `optional fields are not supported; use ${m.name.getText()}: Option<T> (null for none)`);
         const name = m.name.text;
         if (RESERVED_FIELDS.has(name)) reporter.fail(m.name, `"${name}" is reserved; pick another field name`);
+        if (inherited.has(name))
+          reporter.fail(
+            m.name,
+            `${decl.name.text} inherits "${name}" from ${inherited.get(name)}: a struct cannot declare an inherited field again; leave it out`,
+          );
         const problem = cNameProblem(name);
         if (problem) reporter.fail(m.name, problem);
         const type = typesolName(m.type, imports) === "BigVec" ? bigVecField(m, decl) : fieldType(m.type);
@@ -1669,10 +1804,11 @@ function analyzeStructs(
         fields.push({ name, type, node: m, ...(idlBytes ? { idlBytes } : {}), ...(idlName ? { idlName } : {}) });
       }
       checkSnakeDuplicates(
-        decl.members.map((m) => ({ name: (m.name as ts.Identifier).text, node: m })),
+        fields.map((f) => ({ name: f.name, node: f.node ?? decl })),
         "fields",
         reporter,
       );
+      for (const f of fields) if (f.node && ts.isTypeElement(f.node)) members.set(f.name, f.node);
       const name = decl.name.text;
       // `/** @layout borsh */`: stored as Anchor stores it.
       const layoutTag = ts.getJSDocTags(decl).find((t) => t.tagName.text === "layout");
@@ -1685,6 +1821,11 @@ function analyzeStructs(
         reporter.fail(big.node!, "a @layout borsh struct cannot hold a BigVec: BigVec is read in place (loadRaw / loadRawMut) from a fixed layout");
       if (big && fields.some((f) => f !== big && growable(f)))
         reporter.fail(big.node!, `${decl.name.text} has a Vec and a BigVec: only one list may run to the end of the account`);
+      if (big && fields.at(-1) !== big)
+        reporter.fail(
+          decl.name,
+          `${decl.name.text} adds fields after the BigVec it inherits; a BigVec is the last field (its elements run to the end of the account)`,
+        );
       // In a @layout borsh struct a Vec<T> is Anchor's: held on the heap while an instruction runs, any field, bounded
       // only by the account when it is written back.
       if (layoutText === "borsh") for (const f of fields) if (growable(f)) f.type = { ...(f.type as FieldType & { kind: "vec" }), heap: true };
@@ -1705,10 +1846,16 @@ function analyzeStructs(
         accountDiscriminator: accountDiscriminator(decl, name, reporter),
         eventDiscriminator: discriminator(`event:${name}`),
         node: decl,
+        members,
+        ...(ancestors.length ? { ancestors } : {}),
         layout: layoutText === "borsh" ? "borsh" : "fixed",
       });
     });
-  }
+    if (!structs.has(decl.name.text)) failed.add(decl.name.text);
+    defining.delete(decl.name.text);
+    ({ scope, imports } = saved);
+  };
+  for (const item of items) define(item);
 
   // Data enums: a union of object types, each with a string-literal `kind` naming the variant.
   for (const { decl, imports: fileImports } of aliases) {
@@ -2054,7 +2201,7 @@ function checkBorshLayout(s: StructDef, structs: Map<string, StructDef>, dataEnu
   };
   for (const f of s.fields) {
     const t = f.type;
-    const at = s.node.members.find((m) => m.name && ts.isIdentifier(m.name) && m.name.text === f.name) ?? s.node;
+    const at = s.members.get(f.name) ?? s.node;
     if (fixed(t) || t.kind === "fstring" || t.kind === "string") continue;
     if (t.kind === "dataEnum") {
       // Borsh enum: tag, then the variant's fields; each a fixed-size value or a string.
@@ -2112,7 +2259,12 @@ function analyzeHelper(
     const s = sn ? structs.get(sn) : undefined;
     if (s && (s.size === undefined || s.vec))
       reporter.fail(fn.type, `${s.name} has variable-size fields and cannot be returned; return a struct of fixed size`);
-    if (!s) reporter.fail(fn.type, "helpers return void, an integer, boolean, Pubkey, string, a struct or a type parameter");
+    if (!s && mentionsBroken(fn.type)) reporter.bail();
+    if (!s)
+      reporter.fail(
+        fn.type,
+        unsupportedTypeForm(fn.type, scope.imports) ?? "helpers return void, an integer, boolean, Pubkey, string, a struct or a type parameter",
+      );
     returns = { kind: "struct", name: s.name };
   }
   const params = fn.parameters
@@ -2157,7 +2309,12 @@ function analyzeHelper(
       return { name: p.name.text, type: { kind: "account" } as ValueType, account, node: p };
     });
   // `/** @noinline */` on the function (or on the `const f = …` declaring an arrow).
-  const noinline = [fn, ...(ts.isVariableDeclaration(fn.parent) ? [fn.parent] : [])].some((n) => ts.getJSDocTags(n).some((t) => t.tagName.text === "noinline"));
+  const tagged = (tag: string) =>
+    [fn, ...(ts.isVariableDeclaration(fn.parent) ? [fn.parent] : [])].some((n) => ts.getJSDocTags(n).some((t) => t.tagName.text === tag));
+  const noinline = tagged("noinline");
+  // `/** @inline */`: the build never keeps it out of line on its own to fit the stack (clang may still).
+  const inline = tagged("inline");
+  if (noinline && inline) reporter.fail(fn, "a helper is either @noinline or @inline, not both");
   return {
     name,
     display,
@@ -2167,6 +2324,7 @@ function analyzeHelper(
     statements: bodyStatements(fn, !returns),
     imports: scope.imports,
     ...(noinline ? { noinline } : {}),
+    ...(inline ? { inline } : {}),
   };
 }
 
@@ -2270,7 +2428,7 @@ function checkRecursion(sources: HelperSource[], decls: Map<ts.Node, string>, ch
       }
       ts.forEachChild(n, visit);
     };
-    visit(h.node.body!);
+    if (h.node.body) visit(h.node.body);
     calls.set(h.name, out);
   }
   const state = new Map<string, "visiting" | "done">();
@@ -2349,9 +2507,68 @@ const ACCOUNT_TYPES = new Set([
 const withoutNull = (t: ts.TypeNode): ts.TypeNode =>
   ts.isUnionTypeNode(t) && t.types.length === 2 ? (t.types.find((x) => !(ts.isLiteralTypeNode(x) && x.literal.kind === ts.SyntaxKind.NullKeyword)) ?? t) : t;
 
+/**
+ * Struct, account group and data enum declarations of the program being analyzed that failed, with an error saying why:
+ * a type naming one of them is not reported again (its error would only repeat that one).
+ */
+let brokenTypes = new Set<string>();
+
+/** Whether a type names a declaration that failed (brokenTypes). */
+function mentionsBroken(node: ts.Node): boolean {
+  if (!brokenTypes.size) return false;
+  const visit = (n: ts.Node): boolean =>
+    (ts.isTypeReferenceNode(n) && ts.isIdentifier(n.typeName) && brokenTypes.has(n.typeName.text)) || !!ts.forEachChild(n, visit);
+  return visit(node);
+}
+
+/**
+ * What to write instead of a TypeScript type form TypeSOL does not have (a parameter's, a field's, a result's or a
+ * local's type), or undefined when the type is not one of those forms.
+ */
+export function unsupportedTypeForm(node: ts.TypeNode, imports: Map<string, string>): string | undefined {
+  while (ts.isParenthesizedTypeNode(node)) node = node.type;
+  if (ts.isTypeOperatorNode(node)) {
+    if (node.operator === ts.SyntaxKind.KeyOfKeyword)
+      return "keyof types are not supported: a program picks a field in code; use an enum for the choice (switch on it to read the field)";
+    if (node.operator === ts.SyntaxKind.ReadonlyKeyword)
+      return "readonly types are not supported: write the type itself (helper parameters are read-only already)";
+    return "unique symbol types are not supported";
+  }
+  if (ts.isIndexedAccessTypeNode(node)) return `indexed access types (${node.getText()}) are not supported: write the field's type itself`;
+  if (ts.isTypeQueryNode(node)) return `typeof in a type (${node.getText()}) is not supported: write the type itself`;
+  if (ts.isTypePredicateNode(node)) return "type predicates (x is T) are not supported: return a boolean, and test the data enum's kind where you use it";
+  if (ts.isFunctionTypeNode(node)) return "a function type is only a helper parameter's type (f: (x: u64) => u64): structs, results and arguments hold data";
+  if (ts.isLiteralTypeNode(node) && node.literal.kind !== ts.SyntaxKind.NullKeyword)
+    return `literal types (${node.getText()}) are not supported: take the integer, boolean or string type itself, or an enum for named choices`;
+  if (ts.isUnionTypeNode(node)) {
+    const rest = node.types.filter((t) => !(ts.isLiteralTypeNode(t) && t.literal.kind === ts.SyntaxKind.NullKeyword));
+    if (rest.every((t) => ts.isLiteralTypeNode(t)))
+      return `a union of literal types (${node.getText()}) is not supported: use an enum for named choices, or the integer type itself`;
+    if (rest.length > 1)
+      return `union types (${node.getText()}) are not supported: a value has one type; use a data enum (type V = { kind: "A"; … } | { kind: "B"; … }) for a value of several shapes`;
+  }
+  if (ts.isIntersectionTypeNode(node))
+    return "intersection types (A & B) are not supported: declare an interface that extends the structs and adds the other fields";
+  if (ts.isTypeReferenceNode(node) && ts.isIdentifier(node.typeName) && !imports.has(node.typeName.text)) {
+    const name = node.typeName.text;
+    if (name === "Readonly" || name === "ReadonlyArray") return `${name}<T> is not supported: write T itself (helper parameters are read-only already)`;
+    if (["Pick", "Omit", "Partial", "Required", "Record", "Exclude", "Extract", "NonNullable", "ReturnType", "Parameters"].includes(name))
+      return `${name}<…> is not supported: declare the struct it describes with its fields (interface Name { … })`;
+  }
+  return undefined;
+}
+
+/** The members of a struct's declaration: the interface's, or the object type's (`type P = { … }`). */
+export function structMembers(decl: StructDecl): ts.NodeArray<ts.TypeElement> {
+  if (ts.isInterfaceDeclaration(decl)) return decl.members;
+  let t = decl.type;
+  while (ts.isParenthesizedTypeNode(t)) t = t.type;
+  return (t as ts.TypeLiteralNode).members;
+}
+
 /** An interface with an account-typed field: an account group. */
-function isAccountGroup(decl: ts.InterfaceDeclaration, imports: Map<string, string>): boolean {
-  return decl.members.some((m) => ts.isPropertySignature(m) && m.type && ACCOUNT_TYPES.has(typesolName(withoutNull(m.type), imports) ?? ""));
+function isAccountGroup(decl: StructDecl, imports: Map<string, string>): boolean {
+  return structMembers(decl).some((m) => ts.isPropertySignature(m) && m.type && ACCOUNT_TYPES.has(typesolName(withoutNull(m.type), imports) ?? ""));
 }
 
 function analyzeInstruction(
@@ -2771,6 +2988,7 @@ function unwrapConstraints(node: ts.TypeNode, reporter: Reporter, imports: Map<s
 const MAX_PERMITTED_DATA_INCREASE = 10_240;
 
 function resolveAccountKind(node: ts.TypeNode, reporter: Reporter, imports: Map<string, string>, structs: Map<string, StructDef>): ParamKind {
+  if (mentionsBroken(node)) reporter.bail();
   const outer = typesolName(node, imports);
   const ref = node as ts.TypeReferenceNode;
   const inner = (): ts.TypeNode => {
@@ -2936,7 +3154,8 @@ function resolveAccountKind(node: ts.TypeNode, reporter: Reporter, imports: Map<
     );
   reporter.fail(
     node,
-    "parameter type must be an integer, boolean, Pubkey, string, or an account type (Signer, Account<T>, Mut<T>, Init<T>, AccountInfo, TokenAccount, Mint, SystemProgram, TokenProgram, Token2022Program, TokenInterface, Program<...>)",
+    unsupportedTypeForm(node, imports) ??
+      "parameter type must be an integer, boolean, Pubkey, string, or an account type (Signer, Account<T>, Mut<T>, Init<T>, AccountInfo, TokenAccount, Mint, SystemProgram, TokenProgram, Token2022Program, TokenInterface, Program<...>)",
   );
 }
 

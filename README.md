@@ -387,16 +387,16 @@ toolchain and records them with every result:
 <!-- bench:table -->
 | Instruction | TypeSOL | Pinocchio 0.10 | Native Rust | Anchor 1.0.2 |
 | --- | ---: | ---: | ---: | ---: |
-| counter.initialize | **1,856** | 3,186 | 4,601 | 6,573 |
+| counter.initialize | **1,852** | 3,186 | 4,601 | 6,573 |
 | counter.increment | **110** | 113 | 857 | 2,323 |
-| vault.open | **1,875** | 3,185 | 4,613 | 6,627 |
+| vault.open | **1,871** | 3,185 | 4,613 | 6,627 |
 | vault.deposit | **1,314** | 1,377 | 2,832 | 4,355 |
 | vault.withdraw | **315** | 370 | 1,176 | 3,628 |
 | vault.shut | **161** | 167 | 950 | 2,024 |
-| escrow.make | **3,595** | 6,179 | 9,240 | 13,304 |
-| escrow.take | **4,019** | 4,051 | 8,500 | 14,365 |
-| escrow.refund | **2,696** | 2,769 | 5,695 | 8,449 |
-| binary, counter / vault / escrow | 11.1 / 14.1 / 21.5 KB | 19.6 / 22.9 / 29.4 KB | 27.9 / 35.0 / 46.5 KB | 145.2 / 158.9 / 190.7 KB |
+| escrow.make | **3,590** | 6,179 | 9,240 | 13,304 |
+| escrow.take | **3,945** | 4,051 | 8,500 | 14,365 |
+| escrow.refund | **2,622** | 2,769 | 5,695 | 8,449 |
+| binary, counter / vault / escrow | 11.0 / 14.1 / 21.4 KB | 19.6 / 22.9 / 29.4 KB | 27.9 / 35.0 / 46.5 KB | 145.2 / 158.9 / 190.7 KB |
 <!-- /bench:table -->
 
 `initialize`, `open` and `make` include the PDA bump search. TypeSOL hashes PDA candidates with the sha256 and
@@ -409,7 +409,7 @@ units are not a safety claim. The differential tests also run the escrow against
 These three programs' Pinocchio versions were written for this comparison.
 
 <!-- bench:official -->
-On the official examples, 17 programs of solana-developers/program-examples@de09019 that this project did not write (26 instructions, `official.ts` in the benchmarks repository), TypeSOL uses fewer compute units than Anchor on 26 of 26 instructions and than native Rust on 26 of 26, and more than Pinocchio on 13 of 26.
+On the official examples, 17 programs of solana-developers/program-examples@de09019 that this project did not write (26 instructions, `official.ts` in the benchmarks repository), TypeSOL uses fewer compute units than Anchor on 26 of 26 instructions and than native Rust on 26 of 26, and more than Pinocchio on 12 of 26.
 <!-- /bench:official -->
 
 Those Pinocchio versions often do less: favorites, close-account and

@@ -110,6 +110,9 @@ export interface StructField {
   node?: ts.Node;
 }
 
+/** A struct's declaration: an interface, or an object type alias (`type Point = { x: u64; y: u64 }`). */
+export type StructDecl = ts.InterfaceDeclaration | ts.TypeAliasDeclaration;
+
 /** Every exported interface. Used as account data, nested in other structs, or emitted as an event. */
 export interface StructDef {
   name: string;
@@ -130,7 +133,15 @@ export interface StructDef {
   bigVec?: { name: string; elem: FieldType; elemSize: number };
   accountDiscriminator: number[];
   eventDiscriminator: number[];
-  node: ts.InterfaceDeclaration;
+  /** `interface X { … }` or `type X = { … }`. */
+  node: StructDecl;
+  /**
+   * The member declaring each field, by name: the struct's own, and for the fields it inherits (`interface B extends
+   * A`), the parent's (for doc comments and messages).
+   */
+  members: Map<string, ts.TypeElement>;
+  /** The structs it extends, directly or through them (`interface B extends A`), nearest first. */
+  ancestors?: string[];
   /** Not exported (`interface Pair { … }`): its file's own, for helpers and locals, and left out of the IDL. */
   local?: true;
   /**
@@ -330,6 +341,8 @@ export interface Helper {
   imports: Map<string, string>;
   /** `/** @noinline *\/`: a C function of its own that clang never inlines, so its locals get a stack frame of their own. */
   noinline?: boolean;
+  /** `/** @inline *\/`: never made noinline by the build to fit the stack (clang still decides whether to inline it). */
+  inline?: boolean;
 }
 
 /** A top-level compile-time constant. `type` is set when annotated (`const FEE: u16 = 30n`). */

@@ -1,7 +1,7 @@
 import ts from "typescript";
 import { base58 } from "../../keys.js";
 import { calleeName, resolveValueType } from "../analyze.js";
-import { INT_INFO, unsignedC, type IntName, type ScalarType, type ValueType, optionKey, sameType, typeName } from "../model.js";
+import { INT_INFO, unsignedC, type FieldType, type IntName, type ScalarType, type ValueType, optionKey, sameType, typeName } from "../model.js";
 import {
   U64,
   U8,
@@ -241,6 +241,8 @@ export abstract class ExpressionEmitter extends StorageEmitter {
       if (ts.isAsExpression(node) && ts.isTypeReferenceNode(node.type) && ts.isIdentifier(node.type.typeName) && node.type.typeName.text === "const")
         return this.expr(node.expression, hint);
       const t = resolveValueType(node.type, this.scope);
+      if ((!t || t.kind === "vecArg" || t.kind === "dataEnumArg") && ts.isSatisfiesExpression(node))
+        this.fail(node.type, `satisfies ${node.type.getText()} is not supported here: annotate the binding instead (const q: ${node.type.getText()} = …)`);
       if (!t || t.kind === "vecArg" || t.kind === "dataEnumArg")
         this.fail(node.type, "`as` names an integer, boolean, Pubkey, enum, option or string type the value already has");
       const v = this.expr(node.expression, t);
@@ -358,8 +360,16 @@ export abstract class ExpressionEmitter extends StorageEmitter {
         if (typed.type.name === "u256") return { c: `ts_u256_bit(${typed.c}, ts_u256_lit(~0ULL, ~0ULL, ~0ULL, ~0ULL), 2)`, type: typed.type };
         return { c: `((${INT_INFO[typed.type.name].c})~${typed.c})`, type: typed.type };
       }
+      if (node.operator === ts.SyntaxKind.PlusPlusToken || node.operator === ts.SyntaxKind.MinusMinusToken) this.fail(node, incrementAsValue(node));
       this.fail(node, "this operator is not supported");
     }
+    if (ts.isPostfixUnaryExpression(node)) this.fail(node, incrementAsValue(node));
+    if (ts.isVoidExpression(node)) this.fail(node, "void is not supported: call the function as a statement (its result is then unused)");
+    if (ts.isNewExpression(node))
+      this.fail(
+        node,
+        `new is not supported: ${/^new\s+(Map|Set)\b/.test(node.getText()) ? "a program has no Map or Set; keep entries in a FixedVec<T, N> of structs (or a FixedArray), or one account per key (a PDA)" : "there are no classes; build structs with object literals and lists with fixedVec([…]) / fixedArray<T, N>(fill)"}`,
+      );
     if (ts.isBinaryExpression(node)) return this.binary(node, hint);
     if (ts.isConditionalExpression(node)) return this.conditional(node, hint);
     if (ts.isArrayLiteralExpression(node))
@@ -594,6 +604,8 @@ export abstract class ExpressionEmitter extends StorageEmitter {
     if (r) return this.readStorage(r, node);
     // Surface the more specific message a call might give (e.g. loadAccount used inline).
     if (ts.isCallExpression(node.expression)) this.call(node.expression, false);
+    if (node.expression.kind === ts.SyntaxKind.ThisKeyword)
+      this.fail(node.expression, "there is no this in TypeSOL: a function takes what it uses as parameters (p: Point, then p.x)");
     this.fail(node, "unsupported property access");
   }
 
@@ -957,6 +969,11 @@ export abstract class ExpressionEmitter extends StorageEmitter {
     if (op === K.GreaterThanGreaterThanGreaterThanToken) this.fail(node.operatorToken, ">>> does not exist for bigint; use >>");
     const isBit = op === K.AmpersandToken || op === K.BarToken || op === K.CaretToken;
     const isArith = op === K.PlusToken || op === K.MinusToken || op === K.AsteriskToken || op === K.SlashToken || op === K.PercentToken || isBit;
+    if (!isEq && !isCmp && !isArith && op >= K.FirstAssignment && op <= K.LastAssignment)
+      this.fail(
+        node.operatorToken,
+        `an assignment (${node.operatorToken.getText()}) is a statement in TypeSOL, not a value: write ${node.left.getText()} ${node.operatorToken.getText()} …; on its own line, then read ${node.left.getText()}`,
+      );
     if (!isEq && !isCmp && !isArith) this.fail(node.operatorToken, `operator ${node.operatorToken.getText()} is not supported`);
 
     // Lower the non-literal side first so a literal on the other side takes its type.
@@ -980,6 +997,7 @@ export abstract class ExpressionEmitter extends StorageEmitter {
       const neg = op === K.ExclamationEqualsEqualsToken || op === K.ExclamationEqualsToken;
       const opt = (left.type.kind === "option" ? left.type : right.type) as ValueType & { kind: "option" };
       const inner = opt.inner;
+      this.refuseReferenceEquality(node, opt);
       const valueEq = (a: string, b: string) =>
         inner.kind === "pubkey" ? `ts_key_eq(&${a}, &${b})` : inner.kind === "bool" ? `((${a} != 0) == (${b} != 0))` : `(${a} == ${b})`;
       const hold = (v: Value, nodeOf: ts.Node) => {
@@ -1015,6 +1033,7 @@ export abstract class ExpressionEmitter extends StorageEmitter {
 
     if (isEq) {
       const neg = op === K.ExclamationEqualsEqualsToken || op === K.ExclamationEqualsToken;
+      this.refuseReferenceEquality(node, left.type);
       const c =
         left.type.kind === "pubkey"
           ? `ts_key_eq(${left.c}, ${right.c})`
@@ -1029,6 +1048,59 @@ export abstract class ExpressionEmitter extends StorageEmitter {
     if (isCmp && left.type.name === "u256") return { c: `(ts_u256_cmp(${left.c}, ${right.c}) ${node.operatorToken.getText()} 0)`, type: BOOL };
     if (isCmp) return { c: `(${left.c} ${node.operatorToken.getText()} ${right.c})`, type: BOOL };
     return this.arith(op as ts.BinaryOperator, left, right, node);
+  }
+
+  /**
+   * `===`, `!==`, `==` and `!=` compare integers, booleans, enums, Pubkeys and strings by value. Every other value is
+   * held in C by a pointer (or a view), and comparing those would compare where the values are, not what they hold:
+   * the compiler copies structs, lists and data enums where JavaScript would pass the same object (a helper's
+   * argument, a local declared with its type), so the result would not be JavaScript's. Refused, with what to compare.
+   */
+  protected refuseReferenceEquality(node: ts.BinaryExpression, type: ValueType | FieldType): void {
+    // The token's own text: the comparison may be one the compiler built (no source text behind it).
+    const op = ts.tokenToString(node.operatorToken.kind) ?? "this comparison";
+    const t = type as { kind: string; inner?: { kind: string } };
+    switch (t.kind) {
+      case "int":
+      case "bool":
+      case "enum":
+      case "pubkey":
+      case "string":
+        return;
+      case "option":
+      case "optionArg":
+        if (t.kind === "option" && t.inner && ["int", "bool", "enum", "pubkey"].includes(t.inner.kind)) return;
+        this.fail(
+          node,
+          `${op} on two Options of a struct is not supported (it would compare where they are held, not their contents): compare each with null, then compare the fields you need`,
+        );
+      case "struct":
+      case "structRef":
+        this.fail(
+          node,
+          `${op} on two structs is not supported: it would compare where they are held, not their contents, and a struct passed to a helper or declared with its type is a copy; compare the fields you need (a.x === b.x && …)`,
+        );
+      case "dataEnum":
+      case "enumRef":
+      case "dataEnumArg":
+        this.fail(
+          node,
+          `${op} on two data enums is not supported: it would compare where they are held, not their contents; compare .kind, then the fields of the narrowed variants`,
+        );
+      case "vec":
+      case "vecArg":
+      case "array":
+      case "arrayArg":
+      case "rawArray":
+        this.fail(
+          node,
+          `${op} on two lists is not supported: it would compare where they are held, not their contents; compare .length and the elements (.get(i))`,
+        );
+      case "account":
+        this.fail(node, `${op} on two accounts is not supported: it would compare where their records are held; compare their addresses (a.key === b.key)`);
+      default:
+        this.fail(node, `${op} is not supported on ${typeName(type as ValueType)} values: compare their fields or their integer values`);
+    }
   }
 
   /** Checked integer arithmetic into a fresh temporary. */
@@ -1191,4 +1263,13 @@ export abstract class ExpressionEmitter extends StorageEmitter {
     this.line(`${target.c} ${t} = (${target.c})${v.c};`);
     return { c: t, type: to };
   }
+}
+
+/** `const old = i++`: what to write for ++ / -- used as a value. */
+function incrementAsValue(node: ts.PrefixUnaryExpression | ts.PostfixUnaryExpression): string {
+  const op = node.operator === ts.SyntaxKind.PlusPlusToken ? "++" : "--";
+  const x = node.operand.getText();
+  return ts.isPostfixUnaryExpression(node)
+    ? `${x}${op} is a statement in TypeSOL, not a value: read ${x} into a const first, then write ${x}${op}; on its own line`
+    : `${op}${x} is a statement in TypeSOL, not a value: write ${x}${op}; on its own line, then read ${x}`;
 }

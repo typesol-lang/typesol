@@ -32,14 +32,22 @@ export abstract class CpiCoreEmitter extends ViewEmitter {
    * the seeds in Anchor IDL terms when every element is a constant, an argument or an account path.
    * `withBump`: the list ends with its bump (signer seeds, createProgramAddress), so it may hold MAX_SEEDS entries;
    * otherwise the derivation adds the bump, and the list holds one fewer.
+   * `fit`: every seed's length is known here (at most 32 bytes; only a `string` value's is not), so a derivation can
+   * leave out the run-time check of the limits (the count is checked here in every case).
    */
-  protected seeds(node: ts.Expression, extra: number, bound = false, withBump = false): { name: string; count: number; idl: IdlSeed[] | undefined } {
+  protected seeds(
+    node: ts.Expression,
+    extra: number,
+    bound = false,
+    withBump = false,
+  ): { name: string; count: number; idl: IdlSeed[] | undefined; fit: boolean } {
     if (!ts.isArrayLiteralExpression(node)) this.fail(node, "seeds must be an array literal");
     if (withBump && node.elements.length > MAX_SEEDS) this.fail(node, `at most ${MAX_SEEDS} seeds, the bump included (Solana's limit)`);
     if (!withBump && node.elements.length > MAX_SEEDS - 1)
       this.fail(node, `at most ${MAX_SEEDS - 1} seeds: the bump the derivation adds makes ${MAX_SEEDS}, Solana's limit`);
     const parts: string[] = [];
     let idl: IdlSeed[] | undefined = [];
+    let fit = true;
     // The array points at its seeds, which are read when the CPI runs. Seeds that are not constants are copied when
     // the list is written, as JS reads them then, unless nothing can run between the list and the CPI that reads it:
     // no calls or writes among the seeds, nor in the other arguments of the call consuming the list (evaluated before
@@ -107,6 +115,8 @@ export abstract class CpiCoreEmitter extends ViewEmitter {
         const t = this.tmp("seed");
         this.line(`TS_Str ${t} = ${this.ownedString(v).c};`);
         parts.push(`{${t}.ptr, ${t}.len}`);
+        // A string constant's length is known here; any other string's only at run time.
+        if (v.stringLiteral === undefined || Buffer.byteLength(v.stringLiteral, "utf8") > 32) fit = false;
       } else if (v.type.kind === "int") {
         const typed = v.literal !== undefined ? this.literal(v.literal, U64, el) : v;
         const info = INT_INFO[(typed.type as { name: IntName }).name];
@@ -126,12 +136,12 @@ export abstract class CpiCoreEmitter extends ViewEmitter {
     const key = parts.join(", ");
     const reusable = extra === 0 && parts.length > 0 && this.lines.length === mark;
     const known = reusable ? this.seedArrays.get(key) : undefined;
-    if (known && this.scopes.includes(known.scope) && this.lines[known.at]?.trim() === known.text) return { name: known.name, count: parts.length, idl };
+    if (known && this.scopes.includes(known.scope) && this.lines[known.at]?.trim() === known.text) return { name: known.name, count: parts.length, idl, fit };
     const name = this.tmp("seeds");
     const slots = parts.length + extra;
     this.line(`SolSignerSeed ${name}[${Math.max(slots, 1)}] = {${parts.join(", ")}};`);
     if (reusable) this.seedArrays.set(key, { name, scope: this.scopes[this.scopes.length - 1]!, at: this.lines.length - 1, text: this.lines.at(-1)!.trim() });
-    return { name, count: parts.length, idl };
+    return { name, count: parts.length, idl, fit };
   }
 
   /**

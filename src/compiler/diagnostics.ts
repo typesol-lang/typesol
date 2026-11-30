@@ -60,6 +60,11 @@ export class Reporter {
     throw new Bail();
   }
 
+  /** Unwind the current construct without a message: one already reported explains it. */
+  bail(): never {
+    throw new Bail();
+  }
+
   /** Run `fn`, swallowing a `fail` so analysis can continue with the next construct. */
   guard<T>(fn: () => T): T | undefined {
     try {
@@ -75,4 +80,4 @@ export class Reporter {
   }
 }
 
-class Bail extends Error {}
+export class Bail extends Error {}

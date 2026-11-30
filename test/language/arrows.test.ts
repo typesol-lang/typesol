@@ -57,9 +57,7 @@ describe("arrow functions and generic helpers", () => {
     expect(errors(`export function f(x: u64): u64 { let g = (v: u64): u64 => v; return g(x); }`)).toMatch(/declare local functions with const/);
     expect(errors(`export function f(x: u64): u64 { const g = (v: u64) => v; return g(x); }`)).toMatch(/explicit return type/);
     expect(errors(`export const f = (x: u64): u64 => x;`)).toMatch(/instructions are function declarations/);
-    expect(errors(`function id<T>(a: T): T { return a; }\nexport function f(): u64 { return id(1n); }`)).toMatch(
-      /cannot tell what T is from literal arguments/,
-    );
+    expect(errors(`function id<T>(a: T): T { return a; }\nexport function f(): u64 { return id(1n); }`)).toMatch(/cannot tell what T is from these arguments/);
     expect(errors(`function id<T>(a: T): T { return a; }\nexport function f(): u64 { return id<u64>(1n); }`)).toBe("");
     expect(errors(`function id<T>(a: T): T { return a; }\nexport function f(): void { id("x"); }`)).toMatch(/T stands for an integer/);
     expect(errors(`function g<T>(a: T): T { return g(a); }\nexport function f(x: u64): u64 { return g(x); }`)).toMatch(/recursion is not supported: g -> g/);

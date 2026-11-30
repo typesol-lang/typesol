@@ -1,5 +1,14 @@
 import ts from "typescript";
-import { MAX_RETURN_DATA, type TypeScope, calleeName, resolveScalarType, resolveValueType, structNameOf, typesolName } from "../analyze.js";
+import {
+  MAX_RETURN_DATA,
+  type TypeScope,
+  calleeName,
+  resolveScalarType,
+  resolveValueType,
+  structNameOf,
+  typesolName,
+  unsupportedTypeForm,
+} from "../analyze.js";
 import {
   INT_INFO,
   type AccountParam,
@@ -14,6 +23,7 @@ import {
   typeName,
 } from "../model.js";
 import {
+  STRING,
   U64,
   BOOL,
   PUBKEY,
@@ -23,6 +33,7 @@ import {
   type FunctionChoice,
   type Ref,
   cString,
+  fitSuffix,
   fixedVecC,
   helperSignature,
   optC,
@@ -31,12 +42,25 @@ import {
   storageDecl,
   valueC,
 } from "./shared.js";
+import { Bail } from "../diagnostics.js";
 import { CpiEmitter } from "./cpi.js";
-import { cTokens, declaredNames, isGlobalName, parameterDecls, usedNames } from "./outline.js";
+import { SCOPE_MARK, cTokens, declaredNames, isGlobalName, parameterDecls, usedNames } from "./outline.js";
 
 /**
  * Statements: variables, assignment, control flow and return.
  */
+/** The statements that get a C block of their own under StackPlan.scope: every kind that declares no name of the program. */
+const scopedStatement = (s: ts.Statement): boolean =>
+  ts.isExpressionStatement(s) ||
+  ts.isIfStatement(s) ||
+  ts.isSwitchStatement(s) ||
+  ts.isForStatement(s) ||
+  ts.isForOfStatement(s) ||
+  ts.isWhileStatement(s) ||
+  ts.isDoStatement(s) ||
+  ts.isReturnStatement(s) ||
+  ts.isLabeledStatement(s);
+
 /** The built-ins that return whether a proof or signature holds, and fail nothing by themselves. */
 const VERIFIERS = new Set(["merkleVerify", "verifyEd25519", "verifySecp256k1"]);
 /** A call whose result is a proof or signature check: a built-in, or a helper (`name`) returning the result of one (`wraps`). */
@@ -59,11 +83,47 @@ export abstract class StatementEmitter extends CpiEmitter {
       this.line(`sol_log(${cString(`ts:${this.where}`)});`);
       this.line(`sol_log_compute_units();`);
     }
+    // A statement using a name whose declaration failed is skipped: that error explains it.
+    if (this.brokenDecls.size && this.usesBrokenName(stmt)) {
+      this.where = outer;
+      return;
+    }
     try {
-      this.statementInner(stmt, topLevel);
+      // To fit the stack (StackPlan.scope), each statement that declares no name of the program gets a C block of its
+      // own, so clang can give the temporaries of different statements one slot. Blocks whose names are used after
+      // them are taken out again when the function is done (settleScopes).
+      if (this.scopeTemps && scopedStatement(stmt)) {
+        const n = ++this.scopeBlocks;
+        // The mark goes before the brace: read as C tokens (outlinedLoop), a comment is a lone 0, and a declaration
+        // right after a brace must still start a statement.
+        this.line(`/*${SCOPE_MARK}${n}{*/ {`);
+        try {
+          this.block(() => this.statementInner(stmt, topLevel));
+        } finally {
+          this.line(`/*${SCOPE_MARK}${n}}*/ }`);
+        }
+      } else this.statementInner(stmt, topLevel);
+    } catch (e) {
+      if (e instanceof Bail && ts.isVariableStatement(stmt)) for (const d of stmt.declarationList.declarations) this.brokenDecls.add(d);
+      throw e;
     } finally {
       this.where = outer;
     }
+  }
+
+  /** Declarations that failed (a refused const, a nested function declaration): later uses are not reported again. */
+  private readonly brokenDecls = new Set<ts.Node>();
+
+  private usesBrokenName(stmt: ts.Node): boolean {
+    const visit = (n: ts.Node): boolean => {
+      if (ts.isIdentifier(n)) {
+        const sym = this.checker.getSymbolAtLocation(n);
+        const decl = sym?.valueDeclaration ?? sym?.declarations?.[0];
+        if (decl && this.brokenDecls.has(decl)) return true;
+      }
+      return !!ts.forEachChild(n, visit);
+    };
+    return visit(stmt);
   }
 
   protected statementInner(stmt: ts.Statement, topLevel: boolean): void {
@@ -96,11 +156,20 @@ export abstract class StatementEmitter extends CpiEmitter {
     if (ts.isForStatement(stmt)) return this.forLoop(stmt);
     if (ts.isForOfStatement(stmt)) return this.forOf(stmt);
     if (ts.isWhileStatement(stmt)) return this.loop(stmt.expression, stmt.statement, undefined);
+    if (ts.isLabeledStatement(stmt)) return this.labeled(stmt);
+    if ((ts.isBreakStatement(stmt) || ts.isContinueStatement(stmt)) && stmt.label) return this.labeledJump(stmt);
     if (ts.isBreakStatement(stmt) || ts.isContinueStatement(stmt)) {
-      if (stmt.label) this.fail(stmt, "labeled break/continue is not supported");
       if (!this.loops.length) this.fail(stmt, `${ts.isBreakStatement(stmt) ? "break" : "continue"} outside a loop`);
       // Inside a switch, `break` leaves the switch (as in JS) and `continue` targets the enclosing loop.
       if (ts.isContinueStatement(stmt) && !this.loops.at(-1)) this.fail(stmt, "continue outside a loop");
+      // `break` out of a loop (not out of a switch in it) ends its pass early: the loadAccountMut views it held are
+      // dropped first, as the pass's end drops them, so the accounts can be loaded again after the loop.
+      if (ts.isBreakStatement(stmt))
+        for (let n: ts.Node = stmt.parent; n && !ts.isFunctionLike(n) && !ts.isSwitchStatement(n); n = n.parent)
+          if (ts.isIterationStatement(n, false)) {
+            for (const slot of this.loopClaims.get(n.statement) ?? []) this.line(`ts_release_mut(params, &${slot});`);
+            break;
+          }
       this.line(ts.isBreakStatement(stmt) ? `break;` : `goto ${this.loops.at(-1)};`);
       return;
     }
@@ -109,7 +178,82 @@ export abstract class StatementEmitter extends CpiEmitter {
     if (ts.isThrowStatement(stmt)) this.fail(stmt, 'throw is not supported: fail the instruction with require(false, ErrorCode.X) or require(cond, "message")');
     if (ts.isTryStatement(stmt))
       this.fail(stmt, "try/catch is not supported: a failed check or CPI aborts the whole instruction, so check first with require(…)");
-    this.fail(stmt, `${ts.SyntaxKind[stmt.kind]} is not supported in TypeSOL`);
+    if (ts.isEmptyStatement(stmt)) return; // a lone `;`: nothing to do, as in JS
+    if (ts.isFunctionDeclaration(stmt)) {
+      this.brokenDecls.add(stmt);
+      const name = stmt.name?.text ?? "f";
+      this.fail(
+        stmt.name ?? stmt,
+        `function declarations inside a function are not supported: write const ${name} = (…): T => { … } (a closure), or declare ${name} at the top level`,
+      );
+    }
+    if (stmt.kind === ts.SyntaxKind.DebuggerStatement)
+      this.fail(stmt, "debugger is not supported: a program runs on chain, with no debugger; log values with log(…)");
+    if (ts.isClassDeclaration(stmt)) this.fail(stmt, "classes are not supported: describe account data with an interface and logic with functions");
+    if (ts.isWithStatement(stmt)) this.fail(stmt, "with is not supported: name the value it reads from");
+    this.fail(stmt, statementMessage(stmt.kind));
+  }
+
+  /**
+   * `outer: for (…) { … }` (any loop) or `done: { … }`: the statement, then a C label after it for `break outer`, emitted
+   * when a jump uses it. `continue outer` goes to the loop's own `continue` label, so the step of a `for` runs, as in
+   * JS.
+   */
+  protected labeled(stmt: ts.LabeledStatement) {
+    const inner = stmt.statement;
+    const loop = ts.isForStatement(inner) || ts.isForOfStatement(inner) || ts.isWhileStatement(inner) || ts.isDoStatement(inner) ? inner : undefined;
+    if (ts.isLabeledStatement(inner)) this.fail(inner.label, "one label per statement: break and continue name the nearest one");
+    if (ts.isForInStatement(inner)) return this.statement(inner);
+    if (!loop && !ts.isBlock(inner))
+      this.fail(
+        stmt.label,
+        `a label goes on a loop or a block: ${stmt.label.text}: for (…) { … } (break / continue ${stmt.label.text}) or ${stmt.label.text}: { … } (break ${stmt.label.text})`,
+      );
+    if (this.labels.some((l) => l.name === stmt.label.text)) this.fail(stmt.label, `"${stmt.label.text}" already labels an enclosing statement`);
+    const entry = { name: stmt.label.text, node: stmt, depth: this.loops.length, brk: this.tmp("ts_break_"), loop, used: false };
+    this.labels.push(entry);
+    try {
+      this.statement(inner);
+    } finally {
+      this.labels.pop();
+    }
+    if (entry.used) this.line(`${entry.brk}:;`);
+  }
+
+  /**
+   * `break outer` / `continue outer`: a jump to the label after the statement, or to the labeled loop's `continue`
+   * label. The views of loadAccountMut held by the loops it leaves are dropped first, as each loop drops them at the end
+   * of an iteration.
+   */
+  protected labeledJump(stmt: ts.BreakStatement | ts.ContinueStatement) {
+    const name = stmt.label!.text;
+    const entry = [...this.labels].reverse().find((l) => l.name === name);
+    const word = ts.isBreakStatement(stmt) ? "break" : "continue";
+    if (!entry) this.fail(stmt, `${word} ${name}: no enclosing statement is labeled ${name}`);
+    if (ts.isContinueStatement(stmt) && !entry.loop) this.fail(stmt, `continue ${name}: ${name} labels a block, not a loop; continue goes to a loop`);
+    const target = this.loops[entry.depth];
+    if (ts.isContinueStatement(stmt) && !target) this.fail(stmt, `continue ${name} cannot leave the function it is in`);
+    // The loops left: those around the jump up to the labeled one (included for break, whose iteration ends too).
+    for (let n: ts.Node = stmt.parent; n && n !== entry.node; n = n.parent) {
+      if (ts.isFunctionLike(n)) break;
+      if (ts.isIterationStatement(n, false) && (n !== entry.loop || ts.isBreakStatement(stmt)))
+        for (const slot of this.loopClaims.get(n.statement) ?? []) this.line(`ts_release_mut(params, &${slot});`);
+    }
+    if (ts.isBreakStatement(stmt)) {
+      entry.used = true;
+      this.line(`goto ${entry.brk};`);
+    } else this.line(`goto ${target};`);
+  }
+
+  /**
+   * Before a `return` from a helper or a closure: the loadAccountMut views of the loops it leaves are dropped, as each
+   * loop drops them at the end of an iteration, so the caller may load the same accounts again (JavaScript has no such
+   * claims to leak). An instruction's own return needs none: nothing of the instruction runs after it.
+   */
+  protected releaseOnReturn(stmt: ts.ReturnStatement): void {
+    if (!this.helper && !this.inlineFrames.length) return;
+    for (let n: ts.Node = stmt.parent; n && !ts.isFunctionLike(n); n = n.parent)
+      if (ts.isIterationStatement(n, false)) for (const slot of this.loopClaims.get(n.statement) ?? []) this.line(`ts_release_mut(params, &${slot});`);
   }
 
   protected returnStatement(stmt: ts.ReturnStatement) {
@@ -118,6 +262,7 @@ export abstract class StatementEmitter extends CpiEmitter {
     const returns = this.helper ? this.helper.returns : this.ix!.returns;
     if (!returns) {
       if (stmt.expression) this.fail(stmt, this.helper ? "this helper returns void" : "this instruction returns void; use `return;`");
+      this.releaseOnReturn(stmt);
       for (const l of this.epilogue()) this.line(l);
       this.line(`return SUCCESS;`);
       return;
@@ -127,6 +272,7 @@ export abstract class StatementEmitter extends CpiEmitter {
       if (this.helper) {
         // Write the struct through the caller's out pointer (a literal, a place or another helper's result).
         this.writeAggregate({ lv: "(*ret)", type: returns, writable: true }, stmt.expression);
+        this.releaseOnReturn(stmt);
         this.line(`return SUCCESS;`);
         return;
       }
@@ -153,8 +299,11 @@ export abstract class StatementEmitter extends CpiEmitter {
     if (this.helper && returns.kind === "string") {
       // The caller gets its own copy: the text may be account data the caller then changes.
       this.line(`TS_TRY(ts_str_copy(${v.c}, ret));`);
-    } else if (this.helper) this.line(returns.kind === "pubkey" ? `*ret = *(${v.c});` : `*ret = ${v.c};`);
-    else if (returns.kind === "string") {
+      this.releaseOnReturn(stmt);
+    } else if (this.helper) {
+      this.line(returns.kind === "pubkey" ? `*ret = *(${v.c});` : `*ret = ${v.c};`);
+      this.releaseOnReturn(stmt);
+    } else if (returns.kind === "string") {
       // Return data is the Borsh String: u32 length, then the bytes (at most 1024 in all).
       const s = this.tmp("rets");
       const b = this.tmp("retb");
@@ -275,6 +424,8 @@ export abstract class StatementEmitter extends CpiEmitter {
     if (!d || !(list.flags & ts.NodeFlags.Const) || !ts.isIdentifier(d.name) || d.type)
       this.fail(stmt.initializer, "write for (const x of list): one const name, no type annotation");
     if (this.isRemaining(stmt.expression)) this.fail(stmt.expression, "iterate remaining accounts with for (let i = 0n; i < rest.length; i++) and rest.get(i)");
+    if (this.checker.getTypeAtLocation(stmt.expression).flags & ts.TypeFlags.StringLike)
+      this.fail(stmt.expression, "for … of over a string is not supported: a program handles text as UTF-8 bytes (byteLength(s) gives their count)");
     if (ts.isArrayLiteralExpression(stmt.expression) && this.functionList(stmt.expression)) return this.forOfFunctions(stmt, d!.name as ts.Identifier);
     if (this.treeForOf(stmt, d!)) return;
     // Synthetic `list.length` / `list.get(i)` nodes placed at the loop, so errors and checks point at the source.
@@ -728,6 +879,11 @@ export abstract class StatementEmitter extends CpiEmitter {
   protected outlinedLoop(body: ts.Node | undefined, emit: () => void): boolean {
     const returns = (n: ts.Node): boolean => ts.isReturnStatement(n) || (!ts.isFunctionLike(n) && !ts.isClassLike(n) && (ts.forEachChild(n, returns) ?? false));
     if (body && returns(body)) return false;
+    // `break outer` / `continue outer` to a statement around the loop jumps within this function.
+    const jumpsOut = (n: ts.Node): boolean =>
+      ((ts.isBreakStatement(n) || ts.isContinueStatement(n)) && !!n.label && this.labels.some((l) => l.name === n.label!.text)) ||
+      (!ts.isFunctionLike(n) && (ts.forEachChild(n, jumpsOut) ?? false));
+    if (body && jumpsOut(body)) return false;
     // The variables visible here, by C name (innermost first, as lookup finds them).
     const visible = new Map<string, Local>();
     for (const scope of [...[...this.scopes].reverse(), this.args]) for (const l of scope.values()) if (!visible.has(l.c)) visible.set(l.c, l);
@@ -803,7 +959,7 @@ export abstract class StatementEmitter extends CpiEmitter {
   private outlinedParams(c: string, visible: Map<string, Local>): { params: string[]; args: string[]; copyIn: string[]; copyOut: string[] } | undefined {
     const toks = cTokens(c);
     const own = declaredNames(toks);
-    const signature = this.helper ? parameterDecls(helperSignature(this.helper)) : new Map<string, string>();
+    const signature = this.helper ? parameterDecls(helperSignature(this.helper, this.stack.noinline)) : new Map<string, string>();
     const out = { params: [] as string[], args: [] as string[], copyIn: [] as string[], copyOut: [] as string[] };
     for (const n of [...usedNames(toks)].sort()) {
       if (own.has(n) || n === "params" || isGlobalName(n)) continue;
@@ -1104,6 +1260,7 @@ export abstract class StatementEmitter extends CpiEmitter {
       scope: this.scope,
       scopes: this.scopes,
       loops: this.loops.splice(0),
+      labels: this.labels.splice(0),
       args: swap(this.args, c.env.args),
       accounts: swap(this.accounts, bodyAccounts),
     };
@@ -1138,6 +1295,7 @@ export abstract class StatementEmitter extends CpiEmitter {
       this.scopes = saved.scopes;
       this.scope = saved.scope;
       this.loops.push(...saved.loops);
+      this.labels.push(...saved.labels);
     }
     if (!frame.type) {
       if (this.lines[frame.declAt]!.includes(`/* ${frame.result} */`)) this.lines[frame.declAt] = "";
@@ -1287,19 +1445,21 @@ export abstract class StatementEmitter extends CpiEmitter {
       const vt = this.storageValueType(target.type);
       if (vt) this.line(this.writeStorage(target, this.ownedString(this.expect(this.expr(stmt.expression, vt), vt, stmt.expression)).c) + ";");
       else this.writeAggregate(target, stmt.expression);
+      this.releaseOnReturn(stmt);
       this.line(`goto ${frame.label};`);
       return;
     }
     if (!stmt.expression) {
       if (frame.type) this.fail(stmt, "this function returns a value");
+      this.releaseOnReturn(stmt);
       this.line(`goto ${frame.label};`);
       return;
     }
-    this.closureResult(this.expr(stmt.expression, frame.type), stmt.expression, frame);
+    this.closureResult(this.expr(stmt.expression, frame.type), stmt.expression, frame, stmt);
   }
 
   /** Store a closure's result (fixing its type on the first one) and jump past the rest of its body. */
-  protected closureResult(value: Value, at: ts.Expression, frame: (typeof this.inlineFrames)[number]) {
+  protected closureResult(value: Value, at: ts.Expression, frame: (typeof this.inlineFrames)[number], ret?: ts.ReturnStatement) {
     let v = value;
     const stmt = { expression: at };
     if (v.isNull && !frame.type) this.fail(stmt.expression, "give the function a return type to return null");
@@ -1315,6 +1475,7 @@ export abstract class StatementEmitter extends CpiEmitter {
     if (frame.type.kind === "pubkey") this.line(`${frame.result} = *(${v.c});`);
     else if (frame.type.kind === "option" && v.isNull) this.line(`TS_ZERO_LOCAL(&${frame.result}, sizeof(${frame.result}));`);
     else this.line(`${frame.result} = ${this.ownedString(v).c};`);
+    if (ret) this.releaseOnReturn(ret);
     this.line(`goto ${frame.label};`);
   }
 
@@ -1398,6 +1559,7 @@ export abstract class StatementEmitter extends CpiEmitter {
       this.claimSlots.set(call, slot);
       return slot;
     });
+    if (slots.length) this.loopClaims.set(body, slots);
     return () => {
       for (const slot of slots) this.line(`ts_release_mut(params, &${slot});`);
     };
@@ -1448,11 +1610,19 @@ export abstract class StatementEmitter extends CpiEmitter {
 
       const init = d.initializer;
       // `/** @heap */` names a list or struct type (checked again where such locals are made).
-      if (
-        [d, d.parent?.parent].some((n) => n && ts.getJSDocTags(n).some((t) => t.tagName.text === "heap")) &&
-        !(d.type && (["FixedVec", "FixedArray"].includes(typesolName(d.type, this.scope.imports) ?? "") || structNameOf(d.type, this.scope)))
-      )
-        this.heapLocal(d, false);
+      const aggregateType =
+        !!d.type && (["FixedVec", "FixedArray"].includes(typesolName(d.type, this.scope.imports) ?? "") || !!structNameOf(d.type, this.scope));
+      if ([d, d.parent?.parent].some((n) => n && ts.getJSDocTags(n).some((t) => t.tagName.text === "heap")) && !aggregateType) this.heapLocal(d, false);
+      // `/** @stack */`: a list or struct the build never moves to the heap (one declared with its type, or a helper's result).
+      if (this.stackTagged(d)) {
+        if ([d, d.parent?.parent].some((n) => n && ts.getJSDocTags(n).some((t) => t.tagName.text === "heap")))
+          this.fail(d, "a local is either @heap or @stack, not both");
+        let bare = init;
+        while (bare && ts.isParenthesizedExpression(bare)) bare = bare.expression;
+        const result = !d.type && !!bare && ts.isCallExpression(bare) && this.helperOf(bare)?.returns?.kind === "struct";
+        if (!aggregateType && !result)
+          this.fail(d, "@stack is for a local list or struct (declared with its type, or a helper's struct result): the build never moves it to the heap");
+      }
       // Run-time offset views (loadRawAt, rawArrayAt, rbTreeAt) and references into a tree's nodes (views.ts).
       if (this.bindView(d, init, name, c, mutable)) continue;
       // A function as a value: another name for one (`const h = g`), or the one a function returns (`adder(5n)`).
@@ -1598,8 +1768,11 @@ export abstract class StatementEmitter extends CpiEmitter {
       // Struct values: `const p: Point = { x, y }` (or a copy of another Point) is a local of its own.
       const structType = d.type && structNameOf(d.type, this.scope) ? this.model.structs.get(structNameOf(d.type, this.scope)!) : undefined;
       // `/** @heap */`: the local lives on the heap instead of the 4 KiB stack frame.
-      const heap = this.heapLocal(d, !!listType || !!structType);
+      const tagged = this.heapLocal(d, !!listType || !!structType);
+      const stackTag = this.stackTagged(d);
       if (listType) {
+        // To fit the stack, the build may keep it on the heap as if it were /** @heap */ (src/compiler/stack.ts).
+        const heap = this.autoHeap(d, { name: `\`${name}\``, c, bytes: this.fieldBytes(listType), stack: stackTag, heap: tagged }) || tagged;
         if (heap) this.checkHeapRoom(this.fieldBytes(listType), d.type!);
         else this.checkLocalListSize(listType, d.type!, undefined, true);
         let lv = c;
@@ -1617,8 +1790,13 @@ export abstract class StatementEmitter extends CpiEmitter {
         continue;
       }
       if (structType) {
-        if (mutable) this.fail(d, "bind struct values with const (their fields can still be updated)");
+        if (mutable)
+          this.fail(
+            d,
+            `let on a struct is not supported: bind it with const (its fields can still be updated, ${d.name.getText()}.field = …); to replace it whole, assign each field`,
+          );
         if (structType.size === undefined || structType.vec) this.fail(d.type!, `${structType.name} has variable-size fields and cannot be a local`);
+        const heap = this.autoHeap(d, { name: `\`${name}\``, c: `${c}__v`, bytes: structType.size, stack: stackTag, heap: tagged }) || tagged;
         if (heap) {
           this.checkHeapRoom(structType.size, d.type!);
           this.hoistLazy(`${c}__h`, (n) => `TSS_${structType.name} *${n}`);
@@ -1643,14 +1821,19 @@ export abstract class StatementEmitter extends CpiEmitter {
         let ptr: string;
         let writable = true;
         let paths = [`@${c}`];
-        if (enumType && ts.isObjectLiteralExpression(init)) {
+        // A literal, or `cond ? { kind: "A", … } : { kind: "B" }`: built in place (only the chosen branch runs).
+        if (enumType && (ts.isObjectLiteralExpression(init) || ts.isConditionalExpression(init))) {
           name2 = enumType.name;
           this.line(`TSE_${name2} ${c}__v;`);
           this.writeAggregate({ lv: `${c}__v`, type: { kind: "dataEnum", name: name2 }, writable: true }, init);
           ptr = `&${c}__v`;
         } else {
           const r = this.ref(init);
-          if (!r || r.type.kind !== "dataEnum" || (enumType && r.type.name !== enumType.name)) this.fail(init, `expected a ${enumType?.name ?? "data enum"}`);
+          if (!r || r.type.kind !== "dataEnum" || (enumType && r.type.name !== enumType.name))
+            this.fail(
+              init,
+              `expected a ${enumType?.name ?? "data enum"}: a literal ({ kind: "…", … }), a choice between them (c ? { … } : { … }) or another one`,
+            );
           name2 = r.type.name;
           ptr = `(&${r.lv})`;
           writable = r.writable;
@@ -1683,7 +1866,8 @@ export abstract class StatementEmitter extends CpiEmitter {
       if (d.type && typesolName(d.type, this.scope.imports) === "EpochRewards") declared = { kind: "epochRewards" };
       else if (d.type) {
         declared = resolveValueType(d.type, this.scope);
-        if (!declared || declared.kind === "vecArg") this.fail(d.type, "local type must be an integer, boolean, Pubkey, enum, option or string");
+        if (!declared || declared.kind === "vecArg")
+          this.fail(d.type, unsupportedTypeForm(d.type, this.scope.imports) ?? "local type must be an integer, boolean, Pubkey, enum, option or string");
       }
       // `const bump = acct.create(...)` / `const fresh = acct.createIfNeeded(...)` count as top-level statements.
       const isCreate =
@@ -1811,7 +1995,7 @@ export abstract class StatementEmitter extends CpiEmitter {
     const b = bump ? `l_${bump}_${this.temp++}` : this.tmp("bump");
     this.line(`SolPubkey ${key}; uint8_t ${b};`);
     this.line(
-      `if (ts_find_pda(${seeds.name}, ${seeds.count}, ${program.c}, &${key}, &${b}) != SUCCESS) TS_FAIL(TS_ERR_SEEDS, "TypeSOL: no program address for these seeds");`,
+      `if (ts_find_pda${fitSuffix(seeds)}(${seeds.name}, ${seeds.count}, ${program.c}, &${key}, &${b}) != SUCCESS) TS_FAIL(TS_ERR_SEEDS, "TypeSOL: no program address for these seeds");`,
     );
     if (address) this.scopes.at(-1)!.set(address, { c: key, type: PUBKEY, mutable: false });
     if (bump) this.scopes.at(-1)!.set(bump, { c: b, type: { kind: "int", name: "u8" }, mutable: false });
@@ -2025,6 +2209,8 @@ export abstract class StatementEmitter extends CpiEmitter {
       };
       const base = compound[op];
       if (base !== undefined) return this.assign(e.left, e.right, base);
+      if (op === ts.SyntaxKind.BarBarEqualsToken || op === ts.SyntaxKind.AmpersandAmpersandEqualsToken || op === ts.SyntaxKind.QuestionQuestionEqualsToken)
+        return this.logicalAssign(e, op);
       if (op === ts.SyntaxKind.AsteriskAsteriskEqualsToken) {
         // x **= n is x = x ** n; the target is read twice, so it must not run anything (no calls in it).
         let hasCall = false;
@@ -2060,7 +2246,54 @@ export abstract class StatementEmitter extends CpiEmitter {
       this.call(e, topLevel);
       return;
     }
+    if (ts.isVoidExpression(e)) this.fail(e, "void is not supported: call the function as a statement (its result is then unused)");
     this.fail(e, "this expression has no effect; only assignments and calls can be statements");
+  }
+
+  /**
+   * `x ||= b`, `x &&= b` (booleans) and `x ??= b` (Options), as JS runs them: the place is found once, its value read,
+   * and only when that decides it (false, true, empty) is `b` evaluated and written; otherwise nothing runs or is
+   * written.
+   */
+  protected logicalAssign(e: ts.BinaryExpression, op: ts.SyntaxKind) {
+    const word = ts.tokenToString(op as ts.SyntaxKind)!;
+    const target = e.left;
+    if (this.writesThroughVec(target) && this.mayResizeVecs(e.right))
+      this.fail(target, "the right side may change this Vec (a helper, closure or push/pop/clear); store its result in a local first");
+    if (op === ts.SyntaxKind.QuestionQuestionEqualsToken) {
+      // An Option of a struct or an array is a place of its own: written whole, as `=` writes it.
+      const r = this.probe(() => this.ref(target));
+      if (r?.type.kind === "option" && (r.type.inner.kind === "struct" || r.type.inner.kind === "array")) {
+        const ref = this.ref(target)!;
+        if (!ref.writable) this.fail(target, this.readOnly(ref));
+        this.assertNotAliased(this.pathsOf(target), target);
+        this.line(`if (!${ref.lv}.some) {`);
+        this.block(() => this.writeAggregate(ref, e.right));
+        this.line(`}`);
+        return;
+      }
+    }
+    const place = this.place(target);
+    let test: string;
+    if (op === ts.SyntaxKind.QuestionQuestionEqualsToken) {
+      if (place.type.kind !== "option") this.fail(e, `??= needs an Option on the left (${typeName(place.type)} is never null): write ${target.getText()} = …`);
+      const cur = this.tmp("opt");
+      this.line(`${optC(place.type.inner)} ${cur} = ${place.read};`);
+      test = `!${cur}.some`;
+    } else {
+      if (place.type.kind !== "bool")
+        this.fail(
+          e,
+          `${word} works on booleans; on ${typeName(place.type)} JavaScript would test ${place.type.kind === "int" ? "for 0n" : "truthiness"}: write if (…) ${target.getText()} = …`,
+        );
+      test = op === ts.SyntaxKind.BarBarEqualsToken ? `!(${place.read})` : `(${place.read})`;
+    }
+    this.line(`if (${test}) {`);
+    this.block(() => {
+      const value = this.expect(this.expr(e.right, place.type), place.type, e.right);
+      this.line(place.write(value.c) + ";");
+    });
+    this.line(`}`);
   }
 
   protected assign(target: ts.Expression, valueNode: ts.Expression, op?: ts.BinaryOperator, topLevel = false) {
@@ -2086,22 +2319,31 @@ export abstract class StatementEmitter extends CpiEmitter {
         const local = cur === current.c && place.write("X") === `${cur} = X`;
         const bare = (e: ts.Expression): ts.Expression => (ts.isParenthesizedExpression(e) ? bare(e.expression) : e);
         const rhsNode = bare(valueNode);
+        // JS reads the left side before the right side runs. A right side that assigns the local (a closure called in
+        // it) leaves the local's old text in a snapshot taken before it ran (settle), which is then appended to and
+        // stored; otherwise the local itself is appended to, as before.
+        const mark = this.lines.length;
+        const old = () => this.settle({ c: cur, type: STRING }, mark).c;
         if (local && ts.isTemplateExpression(rhsNode)) {
           const pieces = this.templatePieces(rhsNode);
+          const to = old();
           if (pieces.text !== undefined)
-            this.line(`TS_TRY(ts_str_append(&${cur}, ts_str((const uint8_t *)${cString(pieces.text)}, ${Buffer.byteLength(pieces.text, "utf8")})));`);
-          else if (pieces.only !== undefined) this.line(`TS_TRY(ts_str_append(&${cur}, ${pieces.only}));`);
-          else this.line(`TS_TRY(ts_str_append_parts(&${cur}, ${pieces.arr}, ${pieces.n}));`);
+            this.line(`TS_TRY(ts_str_append(&${to}, ts_str((const uint8_t *)${cString(pieces.text)}, ${Buffer.byteLength(pieces.text, "utf8")})));`);
+          else if (pieces.only !== undefined) this.line(`TS_TRY(ts_str_append(&${to}, ${pieces.only}));`);
+          else this.line(`TS_TRY(ts_str_append_parts(&${to}, ${pieces.arr}, ${pieces.n}));`);
+          if (to !== cur) this.line(place.write(to) + ";");
           return;
         }
         const rhs = this.toText(valueNode);
+        const from = old();
         if (local) {
-          this.line(`TS_TRY(ts_str_append(&${cur}, ${rhs}));`);
+          this.line(`TS_TRY(ts_str_append(&${from}, ${rhs}));`);
+          if (from !== cur) this.line(place.write(from) + ";");
           return;
         }
         const t = this.tmp("cat");
         this.line(`TS_Str ${t};`);
-        this.line(`TS_TRY(ts_str_concat(${cur}, ${rhs}, &${t}));`);
+        this.line(`TS_TRY(ts_str_concat(${from}, ${rhs}, &${t}));`);
         this.line(place.write(t) + ";");
         return;
       }
@@ -2168,4 +2410,16 @@ function commaList(e: ts.Expression): ts.Expression[] {
   while (ts.isParenthesizedExpression(e)) e = e.expression;
   if (ts.isBinaryExpression(e) && e.operatorToken.kind === ts.SyntaxKind.CommaToken) return [...commaList(e.left), ...commaList(e.right)];
   return [e];
+}
+
+/** Why a statement is refused (`ts.SyntaxKind[kind]` names some kinds by an alias, such as LastStatement). */
+function statementMessage(kind: ts.SyntaxKind): string {
+  const top: Partial<Record<ts.SyntaxKind, string>> = {
+    [ts.SyntaxKind.InterfaceDeclaration]: "interfaces",
+    [ts.SyntaxKind.TypeAliasDeclaration]: "type aliases",
+    [ts.SyntaxKind.EnumDeclaration]: "enums",
+  };
+  const what = top[kind];
+  if (what) return `${what} are declared at the top level of a file, not inside a function`;
+  return `${ts.SyntaxKind[kind]} is not supported in TypeSOL`;
 }

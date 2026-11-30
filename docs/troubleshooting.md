@@ -122,13 +122,57 @@ a ComputeBudget `requestHeapFrame` instruction to the transaction.
 ### "instruction X (with the helpers inlined into it) needs N bytes of stack; SBPF v0 gives each function 4096"
 
 Under SBPF v0 (the default) every function gets a fixed 4 KiB stack frame, and going past it corrupts memory, so the
-build refuses it. SBPF v1 and v2 (`--sbpf v1` / `v2`) grow frames dynamically, so this limit does not apply there. Large
+build refuses it. SBPF v1 and v2 (`--sbpf v1` / `v2`) size each function's frame, so the 4 KiB limit is lifted there,
+but they have limits of their own (the next two entries). Large
 structs and arrays copied into typed locals (`const q: Big = acct.big`) are the usual cause: bind them without a type
 (`const q = acct.big`, a reference into the account data). The message lists the biggest locals (clang's frame layout: a
 local's name and the source line near it; the locals of an inlined helper show as unnamed, with the helpers' locals that
 may be them). Helpers are often inlined into their instruction, so their locals count toward its frame: mark one `/**
 @noinline */` to give it a 4 KiB frame of its own (a few compute units per call), or declare a large local list or
 struct of an instruction `/** @heap */` to keep it on the heap (about 18 CU for the allocation).
+
+The build tries those itself before it gives this error ([Memory](language-basics.md#memory-stack-and-heap)): when they
+were not enough, the message ends with "To fit, the build also tried …", and lists the locals the heap could not hold.
+What is left is usually a helper's own locals (the build keeps a helper's locals on the stack: it may run many times,
+and the heap is never freed) or one local larger than the heap. With `const STACK_AUTO = false` (or `--stack-auto off`)
+the build does not try, and gives the error as it is.
+
+### "note: instruction X did not fit the stack …"
+
+Not an error: the program did not fit the stack as written, and the build laid it out another way (the notes after it
+say how, and `<name>.build.json` records it under `stack`). Its binary differs from what the source would give if it
+fitted, so a port comparing compute units with its original should look at the notes: a helper kept out of line costs
+about 10 compute units per call, a local on the heap about 17 and its bytes of heap. Declaring the same yourself
+(`/** @noinline */`, `/** @heap */`) or binding large values as references instead of copies gives the same or better,
+and `/** @inline */` or `/** @stack */` keeps the build from choosing a helper or a local.
+
+### "… needs N bytes of stack; SBPF v1 allows one function at most 32767"
+
+On SBPF v1 and v2 a load or store reaches its stack slot with a signed 16-bit offset, so a frame over 32,767 bytes
+cannot be addressed: clang's SBF backend builds it anyway, with the large offsets wrapped, and the program reads and
+writes the wrong memory. The build refuses such a frame. The remedies are the ones above: references instead of copies,
+`/** @heap */` on a large local of an instruction, or a `/** @noinline */` helper for work with large locals of its
+own.
+
+### "the deepest call path needs N bytes of stack; SBPF v1 gives all the frames of a call path together 262144"
+
+On SBPF v1 and v2 every frame of a call path (the entrypoint, the instruction, each helper it calls in turn) comes out
+of one 256 KiB stack, and past it the program fails with an access violation. After linking, the build measures the
+deepest path from the program's own code (its calls and the frame each function reserves, so a helper clang inlined
+counts in its caller) and refuses a program whose deepest path is over 262,144 bytes. The message lists the path with
+each function's frame. Shorten it: keep large values in account data or on the heap, or call the helpers with large
+frames one after another rather than from each other. (An indirect call, which TypeSOL does not generate, cannot be
+followed: a program with one is refused with a request to report it.)
+
+### "… a call passes arguments on the stack past the end of the 4096-byte frame of SBPF v0"
+
+A helper call with more than 5 arguments in C (its parameters, plus one for the program's context and one for a
+returned value) passes the rest on the stack, after the caller's locals. When the caller's frame is at the limit,
+those arguments overwrite its own values. clang's SBF backend reports this ("A function call in method … overwrites
+values in the frame") but still builds, and such a program computed wrong results; the build now refuses it, naming the
+function and the helpers it calls with arguments on the stack. Give the helper fewer parameters (a struct parameter is
+passed as one pointer) or make room in the caller as above. The backend's other message, "Stack offset of N exceeded
+max offset of M", is refused the same way.
 
 ### "… is missing, but typesol.json records …"
 

@@ -1,19 +1,21 @@
 import { createHash } from "node:crypto";
 import { createRequire } from "node:module";
 import ts from "typescript";
-import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { analyze, LIB_PATH } from "./analyze.js";
 import { hintForTypeScript, messageForTypeScript } from "./hints.js";
 import { emitProgram, type EmitOptions } from "./emit/index.js";
 import { buildIdl } from "./idl.js";
-import { buildSharedObject, checkToolchain, shortClang, TESTED_TOOLCHAIN, type Sbpf } from "./toolchain.js";
+import { buildSharedObject, checkToolchain, measureFrames, shortClang, TESTED_TOOLCHAIN, type Sbpf } from "./toolchain.js";
+import { buildWithStackLayout, type StackReport } from "./stack.js";
 import { BUILTINS_SOURCE, RUNTIME_DIR } from "./toolchain.js";
 import type { ProgramModel } from "./model.js";
 
 export { CompileError, formatDiagnostic, type Diagnostic } from "./diagnostics.js";
 export type { ProgramModel } from "./model.js";
-export { SBPF_VERSIONS, TESTED_TOOLCHAIN, type Sbpf } from "./toolchain.js";
+export { SBPF_VERSIONS, TESTED_TOOLCHAIN, StackLimitError, type Sbpf } from "./toolchain.js";
+export { describeAction, stackNotes, type StackAction, type StackReport } from "./stack.js";
 
 /** The hint the CLI adds under a TypeScript error (what to write instead in a TypeSOL program), for the editor plugin. */
 export function typescriptHint(d: ts.Diagnostic): string | undefined {
@@ -68,6 +70,11 @@ export interface BuildManifest {
   binary: string;
   /** Set when the build ran in the pinned container (`typesol build --docker`, after 0.44.0): what that environment is. */
   container?: ContainerIdentity;
+  /**
+   * Set when the program did not fit the stack as it is and the build laid it out another way (src/compiler/stack.ts):
+   * what it did, in order, and the frames of the functions that did not fit, before and after.
+   */
+  stack?: StackReport;
 }
 
 /**
@@ -115,6 +122,8 @@ export interface BuildResult extends Generated {
   cPath: string;
   idlPath: string;
   idl: ReturnType<typeof buildIdl>;
+  /** What the build did to fit the stack (also in the manifest); undefined when the program fitted as it is. */
+  stack?: StackReport;
 }
 
 /** A step of `build`, for `onStep`: the C generated (the sources read), the C compiled and linked. */
@@ -134,35 +143,77 @@ export function build(
   entry: string,
   outDir: string,
   programAddress: string,
-  opts: { sbpf?: Sbpf; profile?: boolean; onStep?: (step: BuildStep) => void } = {},
+  opts: {
+    sbpf?: Sbpf;
+    profile?: boolean;
+    onStep?: (step: BuildStep) => void;
+    /**
+     * False: a program that does not fit the stack fails to build (`--stack-auto off`), as with `const STACK_AUTO =
+     * false` in the program; otherwise the build lays it out another way when it can (src/compiler/stack.ts).
+     */
+    stackAuto?: boolean;
+  } = {},
 ): BuildResult {
   const runtime: Record<string, string> = {
     "<runtime>/typesol_rt.h": path.join(RUNTIME_DIR, "typesol_rt.h"),
     "<runtime>/typesol_builtins.c": BUILTINS_SOURCE,
   };
   const runtimeHashes = Object.fromEntries(Object.entries(runtime).map(([k, f]) => [k, sha256(readFileSync(f))]));
-  const gen = generate(entry, { profile: opts.profile });
+  const first = generate(entry, { profile: opts.profile });
   opts.onStep?.("generated");
   const root = path.dirname(path.resolve(entry));
   const changed = (rel: string) =>
     new Error(`${rel} changed while it was being built, so the binary may not be what it holds now: no manifest was written; build again`);
   const sources: Record<string, string> = {};
-  for (const f of gen.files) {
+  for (const f of first.files) {
     const bytes = readFileSync(f);
-    if (decodeSource(bytes) !== gen.texts.get(f)) throw changed(path.relative(root, f));
+    if (decodeSource(bytes) !== first.texts.get(f)) throw changed(path.relative(root, f));
     sources[path.relative(root, f)] = sha256(bytes);
   }
   mkdirSync(outDir, { recursive: true });
-  const base = path.join(outDir, gen.model.name);
+  const base = path.join(outDir, first.model.name);
   const cPath = `${base}.c`;
   const soPath = `${base}.so`;
   const idlPath = `${base}.json`;
   const manifestPath = `${base}.build.json`;
   rmSync(manifestPath, { force: true });
-  writeFileSync(cPath, gen.c);
+  writeFileSync(cPath, first.c);
   // Before clang runs: an untested toolchain is a warning (once), or an error in strict mode.
   const toolchain = checkToolchain();
-  buildSharedObject(cPath, soPath, opts.sbpf);
+  const sbpf = opts.sbpf ?? "v0";
+  const layoutC = `${base}.layout.c`;
+  let built: { gen: Generated; report?: StackReport };
+  try {
+    built = buildWithStackLayout(
+      {
+        // Another layout is generated from the same sources, read again: they must not have changed since.
+        generate: (plan) => {
+          const g = generate(entry, { profile: opts.profile, stack: plan });
+          for (const f of g.files) if (g.texts.get(f) !== first.texts.get(f)) throw changed(path.relative(root, f));
+          return g;
+        },
+        compile: (c, brief) => {
+          writeFileSync(cPath, c);
+          buildSharedObject(cPath, soPath, opts.sbpf, undefined, { brief });
+        },
+        measure: (c) => {
+          writeFileSync(layoutC, c);
+          try {
+            return measureFrames(layoutC, sbpf);
+          } finally {
+            rmSync(layoutC, { force: true });
+          }
+        },
+      },
+      first,
+      { auto: opts.stackAuto !== false && first.model.constants.get("STACK_AUTO")?.value !== false, sbpf },
+    );
+  } catch (e) {
+    // The C left next to a failed build is the program as it is, not a layout tried for it.
+    if (existsSync(cPath)) writeFileSync(cPath, first.c);
+    throw e;
+  }
+  const gen = built.gen;
   opts.onStep?.("compiled");
   const idl = buildIdl(gen.model, programAddress);
   writeFileSync(idlPath, JSON.stringify(idl, null, 2) + "\n");
@@ -182,9 +233,10 @@ export function build(
     profile: !!opts.profile,
     sources,
     binary: sha256(readFileSync(soPath)),
+    ...(built.report ? { stack: built.report } : {}),
   };
   writeFileSync(manifestPath, JSON.stringify(manifest, null, 2) + "\n");
-  return { ...gen, cPath, soPath, idlPath, idl, manifest, manifestPath };
+  return { ...gen, cPath, soPath, idlPath, idl, manifest, manifestPath, ...(built.report ? { stack: built.report } : {}) };
 }
 
 /** A source file's bytes as TypeScript reads them (ts.sys.readFile): UTF-8, or UTF-16 with its byte-order mark, no BOM. */

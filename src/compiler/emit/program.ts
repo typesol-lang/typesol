@@ -1,7 +1,19 @@
 import type { Analysis } from "../analyze.js";
 import ts from "typescript";
 import { type FieldType, type ProgramModel, type StructDef } from "../model.js";
-import { accountLimit, cBytes, scalarStorageC, optC, storageDecl, helperSignature, fieldC, fixedVecC, laterVecC, type EmitOptions } from "./shared.js";
+import {
+  accountLimit,
+  cBytes,
+  scalarStorageC,
+  optC,
+  storageDecl,
+  helperSignature,
+  fieldC,
+  fixedVecC,
+  laterVecC,
+  SEEDS_CHECKED_MARK,
+  type EmitOptions,
+} from "./shared.js";
 import { FunctionEmitter } from "./function.js";
 import { emitBorshCodecs, emitNativeBorshCodecs } from "./borsh.js";
 import { emitRbTrees } from "./rbtree.js";
@@ -86,10 +98,17 @@ export function emitProgram(analysis: Analysis, opts: EmitOptions = {}): string 
     );
   // `const NATIVE_ACCOUNT_WRITES = true`: loadRawMut / storeBorsh / BigVec writes leave writability and aliasing to the
   // runtime, as a native program does (read by the emitter; nothing to define in C).
+  // `const STACK_AUTO = false`: a program that does not fit the stack fails to build instead of being laid out
+  // another way (read by the build, src/compiler/stack.ts; nothing to define in C).
+  const stackAuto = model.constants.get("STACK_AUTO");
+  if (stackAuto && typeof stackAuto.value !== "boolean") reporter.error(analysis.sourceFile, "STACK_AUTO must be true or false");
   const nativeWrites = model.constants.get("NATIVE_ACCOUNT_WRITES");
   if (nativeWrites && typeof nativeWrites.value !== "boolean") reporter.error(analysis.sourceFile, "NATIVE_ACCOUNT_WRITES must be true or false");
   // resizeAccount on a remaining account: the entrypoint records every account's size when the instruction starts.
   if ([...helperBodies, ...ixBodies].some((b) => b.includes("ts_entry_len("))) out.push(`#define TS_RECORD_ENTRY_LEN 1`);
+  // The account-creating runtime helpers leave out the check of the seed limits when every seed list this program
+  // passes them was proven within those limits (see seedsCheckedMark).
+  if (![...helperBodies, ...ixBodies].some((b) => b.includes(SEEDS_CHECKED_MARK))) out.push(`#define TS_PDA_SEEDS_FIT 1`);
   // Native account views share one owner-check cache (ts_owned), zeroed in the entry point.
   if (model.ownerCache) out.push(`#define TS_OWNER_CACHE 1`);
   // An error with code 0 must not return 0 (success): see ts_fail.
@@ -180,7 +199,7 @@ export function emitProgram(analysis: Analysis, opts: EmitOptions = {}): string 
     if (typeof k.value === "object" && k.value !== null) out.push(`static const SolPubkey TSK_${k.name} = {${cBytes(k.value.pubkey)}};`);
   out.push(...emitBorshCodecs(model), ...emitNativeBorshCodecs(model));
   const helpers = [...model.helpers.values()];
-  for (const h of helpers) out.push(helperSignature(h) + ";");
+  for (const h of helpers) out.push(helperSignature(h, opts.stack?.noinline) + ";");
   if (helpers.length) out.push("");
   // RedBlackTree instances: after the helper prototypes (a comparator is a helper), before the code that uses them.
   out.push(...emitRbTrees(model));

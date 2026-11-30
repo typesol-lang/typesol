@@ -748,7 +748,9 @@ static inline __attribute__((always_inline)) uint64_t ts_invoke(TsParams *params
  * The same addresses sol_create_program_address / sol_try_find_program_address compute — sha256 of the seeds, the
  * program id and "ProgramDerivedAddress", valid only off the ed25519 curve — from the sha256 and curve-validation
  * syscalls, which cost a fraction of the 1500 compute units the PDA syscalls charge per attempt. The seed limits are the
- * syscalls' (at most 16 seeds of at most 32 bytes, the bump included), and so is the result for every input.
+ * syscalls' (at most 16 seeds of at most 32 bytes, the bump included), and so is the result for every input. The
+ * `_fit` forms leave the limits out: the compiler calls them for seed lists it proved within them (every seed of a
+ * length known at compile time, and few enough seeds), where the check cannot fail.
  */
 uint64_t sol_curve_validate_point(uint64_t curve_id, const uint8_t *point, uint8_t *result);
 #define TS_MAX_PDA_SEEDS 16
@@ -778,6 +780,10 @@ static inline uint64_t ts_create_pda_address(const SolSignerSeed *seeds, int n, 
   if (!ts_pda_seeds_ok(seeds, n, TS_MAX_PDA_SEEDS) || !ts_pda_hash(seeds, n, NULL, program, out)) return 1; /* not SUCCESS: the PDA syscalls fail the same inputs */
   return SUCCESS;
 }
+static inline uint64_t ts_create_pda_address_fit(const SolSignerSeed *seeds, int n, const SolPubkey *program, SolPubkey *out) {
+  if (!ts_pda_hash(seeds, n, NULL, program, out)) return 1; /* not SUCCESS: on the curve, no PDA */
+  return SUCCESS;
+}
 
 /* msg!("{prefix}{base64(bytes)}") with standard padding, as Raydium's ray_log writes it (at most 300 bytes in). */
 static __attribute__((noinline, unused)) void ts_log_base64(const char *prefix, uint64_t plen, const uint8_t *data, uint64_t len) {
@@ -801,9 +807,12 @@ static __attribute__((noinline, unused)) void ts_log_base64(const char *prefix, 
   sol_log_(out, o);
 }
 
-/* sol_try_find_program_address: the canonical (highest) bump. */
-static inline uint64_t ts_find_pda(const SolSignerSeed *seeds, int n, const SolPubkey *program, SolPubkey *out, uint8_t *bump_out) {
-  if (!ts_pda_seeds_ok(seeds, n, TS_MAX_PDA_SEEDS - 1)) return 1; /* not SUCCESS: the PDA syscalls fail the same inputs */
+/*
+ * sol_try_find_program_address: the canonical (highest) bump. As the syscall (and Pubkey::find_program_address), it
+ * tries the bumps 255 down to 1: bump 0 is never tried, and seeds whose 255 attempts all land on the curve have no
+ * address.
+ */
+static inline uint64_t ts_find_pda_fit(const SolSignerSeed *seeds, int n, const SolPubkey *program, SolPubkey *out, uint8_t *bump_out) {
   /* The seed list is built once; each attempt only changes the bump byte it points at. */
   SolBytes parts[TS_MAX_PDA_SEEDS + 2];
   int k = 0;
@@ -812,7 +821,7 @@ static inline uint64_t ts_find_pda(const SolSignerSeed *seeds, int n, const SolP
   parts[k++] = (SolBytes){&bump, 1};
   parts[k++] = (SolBytes){program->x, 32};
   parts[k++] = (SolBytes){(const uint8_t *)"ProgramDerivedAddress", 21};
-  for (int b = 255; b >= 0; b--) {
+  for (int b = 255; b >= 1; b--) {
     bump = (uint8_t)b;
     sol_sha256(parts, k, out->x);
     uint8_t ignored;
@@ -823,6 +832,22 @@ static inline uint64_t ts_find_pda(const SolSignerSeed *seeds, int n, const SolP
   }
   return 1; /* not SUCCESS: the PDA syscalls fail the same inputs */
 }
+static inline uint64_t ts_find_pda(const SolSignerSeed *seeds, int n, const SolPubkey *program, SolPubkey *out, uint8_t *bump_out) {
+  if (!ts_pda_seeds_ok(seeds, n, TS_MAX_PDA_SEEDS - 1)) return 1; /* not SUCCESS: the PDA syscalls fail the same inputs */
+  return ts_find_pda_fit(seeds, n, program, out, bump_out);
+}
+
+/*
+ * The account-creating helpers below (ts_create_pda_owned, ts_create_pda, ts_create_pda_if_needed, ts_create_owned,
+ * ts_token_existing) take seed lists from the program. Where the compiler proved every list a program passes them within the limits, it
+ * defines TS_PDA_SEEDS_FIT and they leave the check out; a program with one list it could not prove keeps the check in
+ * all of them, so that they stay one copy each.
+ */
+#ifdef TS_PDA_SEEDS_FIT
+#define ts_find_pda_given ts_find_pda_fit
+#else
+#define ts_find_pda_given ts_find_pda
+#endif
 
 /* ---- Account checks ------------------------------------------------------ */
 /* Copy between two places of the same type that cannot overlap (TS_COPY_LOCAL: one is a local of the function):
@@ -1204,7 +1229,7 @@ static inline uint64_t ts_check_program_data(const TsAccount *a, const SolPubkey
   SolSignerSeed seed = {(const uint8_t *)program_id, 32};
   SolPubkey expected;
   uint8_t bump;
-  if (ts_find_pda(&seed, 1, &TS_BPF_UPGRADEABLE_LOADER_ID, &expected, &bump) != SUCCESS || !ts_key_eq(&expected, &a->key))
+  if (ts_find_pda_fit(&seed, 1, &TS_BPF_UPGRADEABLE_LOADER_ID, &expected, &bump) != SUCCESS || !ts_key_eq(&expected, &a->key))
     TS_FAIL(TS_ERR_ADDRESS, "TypeSOL: not this program's ProgramData account");
   return SUCCESS;
 }
@@ -1214,7 +1239,7 @@ static const uint8_t TS_EVENT_IX_TAG[8] = {0xe4, 0x45, 0xa5, 0x2e, 0x51, 0xcb, 0
 static inline uint64_t ts_check_event_authority(const TsAccount *a, const SolPubkey *program_id, uint8_t *bump) {
   SolSignerSeed seed = {(const uint8_t *)"__event_authority", 17};
   SolPubkey expected;
-  if (ts_find_pda(&seed, 1, program_id, &expected, bump) != SUCCESS || !ts_key_eq(&expected, &a->key))
+  if (ts_find_pda_fit(&seed, 1, program_id, &expected, bump) != SUCCESS || !ts_key_eq(&expected, &a->key))
     TS_FAIL(TS_ERR_SEEDS, "TypeSOL: not this program's event authority");
   return SUCCESS;
 }
@@ -1288,6 +1313,12 @@ static inline uint64_t ts_require_pda(const TsAccount *a, const SolSignerSeed *s
     TS_FAIL(TS_ERR_SEEDS, "TypeSOL: PDA seeds do not match account");
   return SUCCESS;
 }
+static inline uint64_t ts_require_pda_fit(const TsAccount *a, const SolSignerSeed *seeds, int n, const SolPubkey *program_id) {
+  SolPubkey derived;
+  if (ts_create_pda_address_fit(seeds, n, program_id, &derived) != SUCCESS || !ts_key_eq(&derived, &a->key))
+    TS_FAIL(TS_ERR_SEEDS, "TypeSOL: PDA seeds do not match account");
+  return SUCCESS;
+}
 
 /* ---- System program CPIs ------------------------------------------------- */
 static inline uint64_t ts_system_transfer_signed(TsParams *params, TsAccount *from, TsAccount *to,
@@ -1317,7 +1348,7 @@ static inline uint64_t ts_create_pda_owned(TsParams *params, TsAccount *payer, T
                                            uint8_t *bump_out) {
   SolPubkey derived;
   uint8_t bump;
-  if (ts_find_pda(seeds, n, params->program_id, &derived, &bump) != SUCCESS ||
+  if (ts_find_pda_given(seeds, n, params->program_id, &derived, &bump) != SUCCESS ||
       !ts_key_eq(&derived, &acct->key))
     TS_FAIL(TS_ERR_SEEDS, "TypeSOL: PDA seeds do not match account");
   /* No check that the address is free: as Anchor's init, the System Program refuses one in use (AccountAlreadyInUse,
@@ -1381,7 +1412,7 @@ static inline uint64_t ts_create_owned(TsParams *params, TsAccount *payer, TsAcc
   uint8_t bump = 0;
   if (n > 0) {
     SolPubkey derived;
-    if (ts_find_pda(seeds, n, params->program_id, &derived, &bump) != SUCCESS || !ts_key_eq(&derived, &acct->key))
+    if (ts_find_pda_given(seeds, n, params->program_id, &derived, &bump) != SUCCESS || !ts_key_eq(&derived, &acct->key))
       TS_FAIL(TS_ERR_SEEDS, "TypeSOL: PDA seeds do not match account");
     seeds[n].addr = &bump;
     seeds[n].len = 1;
@@ -1475,7 +1506,7 @@ static inline uint64_t ts_token_existing(TsParams *params, TsAccount *acct, TsAc
   *bump_out = 0;
   if (n > 0) {
     SolPubkey derived;
-    if (ts_find_pda(seeds, n, params->program_id, &derived, bump_out) != SUCCESS || !ts_key_eq(&derived, &acct->key))
+    if (ts_find_pda_given(seeds, n, params->program_id, &derived, bump_out) != SUCCESS || !ts_key_eq(&derived, &acct->key))
       TS_FAIL(TS_ERR_SEEDS, "TypeSOL: PDA seeds do not match account");
   }
   if (!ts_key_eq(&acct->owner, &tp->key)) TS_FAIL(TS_ERR_WRONG_OWNER, "TypeSOL: account not owned by the token program");
@@ -1557,7 +1588,7 @@ static inline uint64_t ts_create_pda_if_needed(TsParams *params, TsAccount *paye
   if (ts_key_eq(&acct->owner, params->program_id)) {
     SolPubkey derived;
     uint8_t bump;
-    if (ts_find_pda(seeds, n, params->program_id, &derived, &bump) != SUCCESS ||
+    if (ts_find_pda_given(seeds, n, params->program_id, &derived, &bump) != SUCCESS ||
         !ts_key_eq(&derived, &acct->key))
       TS_FAIL(TS_ERR_SEEDS, "TypeSOL: PDA seeds do not match account");
     if (acct->data_len < min_space) TS_FAIL(TS_ERR_ACCOUNT_TOO_SMALL, "TypeSOL: account data too small");
@@ -2465,46 +2496,89 @@ static uint64_t ts_metas_scratch(TsParams *params, SolAccountMeta **out) {
 }
 #endif
 
-/* Base58 text of a 32-byte value (a Pubkey or Hash in a template), on the heap. The value is eight big-endian u32
-   limbs divided by 58^5 at a time, so each pass gives five digits with one 64-bit division per limb. */
+/* The base-58^5 limbs of a value below 2^96 (the last 12 bytes of `in`; the first 20 are zero), by long division:
+   cheaper there than the products of ts_base58_32. Five limbs hold it (58^25 > 2^96); the four above are zero. */
+static __attribute__((noinline)) void ts_base58_low(const uint8_t *in, uint64_t r[9]) {
+  const uint64_t R = 656356768ULL; /* 58^5 */
+  uint64_t a = __builtin_bswap32(*(const ts_u32_unaligned *)(in + 20));
+  uint64_t b = __builtin_bswap32(*(const ts_u32_unaligned *)(in + 24));
+  uint64_t c = __builtin_bswap32(*(const ts_u32_unaligned *)(in + 28));
+  for (int j = 0; j < 4; j++) r[j] = 0;
+  for (int j = 8; j >= 4; j--) {
+    uint64_t q = a / R, rem = a - q * R;
+    a = q;
+    uint64_t cur = (rem << 32) | b;
+    q = cur / R;
+    rem = cur - q * R;
+    b = q;
+    cur = (rem << 32) | c;
+    q = cur / R;
+    r[j] = cur - q * R;
+    c = q;
+  }
+}
+
+/*
+ * Base58 text of a 32-byte value (a Pubkey or Hash in a template), on the heap. The value is eight big-endian u32 limbs
+ * (limb i weighs 2^(32*(7-i))), turned into nine limbs of base 58^5 that give five digits each, at once: row i of T is
+ * 2^(32*(7-i)) written in base 58^5, most significant limb first, so limb j of the result is the sum over i of
+ * limb[i] * T[i][j] plus the carries from the limbs after it (Firedancer's fd_base58 does the same). A value below
+ * 2^96 takes a long division instead (ts_base58_low). Both give the same text for every value
+ * (test/language/base58.test.ts).
+ */
 static uint64_t ts_base58_32(const uint8_t *in, TS_Str *out) {
   static const char digits[] = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
-  const uint64_t D = 656356768ULL; /* 58^5 */
-  uint64_t limb[8];
-  for (int i = 0; i < 8; i++) limb[i] = __builtin_bswap32(*(const ts_u32_unaligned *)(in + 4 * i)); /* big-endian words */
-  /* Digits are written as characters from the end of `buf`, five per pass; 32 bytes need at most 44. */
-  char buf[50];
-  uint64_t pos = sizeof(buf);
-  int start = 0;
-  while (start < 8 && limb[start] == 0) start++;
-  while (start < 8) {
-    uint64_t rem = 0;
-    /* One long-division pass from the first nonzero limb, unrolled. */
-#define TS_B58_STEP(i)                       \
-  {                                          \
-    uint64_t cur = (rem << 32) | limb[i];    \
-    uint64_t q = cur / D;                    \
-    rem = cur - q * D;                       \
-    limb[i] = q;                             \
-  }
-    switch (start) {
-      case 0: TS_B58_STEP(0) /* fallthrough */
-      case 1: TS_B58_STEP(1) /* fallthrough */
-      case 2: TS_B58_STEP(2) /* fallthrough */
-      case 3: TS_B58_STEP(3) /* fallthrough */
-      case 4: TS_B58_STEP(4) /* fallthrough */
-      case 5: TS_B58_STEP(5) /* fallthrough */
-      case 6: TS_B58_STEP(6) /* fallthrough */
-      default: TS_B58_STEP(7)
+  const uint64_t R = 656356768ULL; /* 58^5 */
+  uint64_t r[9];
+  if ((*(const ts_u64_unaligned *)in | *(const ts_u64_unaligned *)(in + 8) | *(const ts_u32_unaligned *)(in + 16)) == 0) {
+    if ((*(const ts_u64_unaligned *)(in + 20) | *(const ts_u32_unaligned *)(in + 28)) == 0) {
+      /* Zero (the System Program's address): a '1' for each byte. */
+      uint8_t *p;
+      TS_TRY(ts_alloc(32, &p));
+      for (int i = 0; i < 4; i++) *(ts_u64_unaligned *)(p + 8 * i) = 0x3131313131313131ULL; /* "11111111" */
+      *out = ts_str(p, 32);
+      return SUCCESS;
     }
-#undef TS_B58_STEP
-    while (start < 8 && limb[start] == 0) start++;
-    uint64_t q;
-    q = rem / 58; buf[--pos] = digits[rem - q * 58]; rem = q;
-    q = rem / 58; buf[--pos] = digits[rem - q * 58]; rem = q;
-    q = rem / 58; buf[--pos] = digits[rem - q * 58]; rem = q;
-    q = rem / 58; buf[--pos] = digits[rem - q * 58]; rem = q;
-    buf[--pos] = digits[rem];
+    ts_base58_low(in, r);
+  } else {
+    static const uint32_t T[8][9] = {
+      {0u, 513735u, 77223048u, 437087610u, 300156666u, 605448490u, 214625350u, 141436834u, 379377856u},
+      {0u, 0u, 78508u, 646269101u, 118408823u, 91512303u, 209184527u, 413102373u, 153715680u},
+      {0u, 0u, 0u, 11997u, 486083817u, 3737691u, 294005210u, 247894721u, 289024608u},
+      {0u, 0u, 0u, 0u, 1833u, 324463681u, 385795061u, 551597588u, 21339008u},
+      {0u, 0u, 0u, 0u, 0u, 280u, 127692781u, 389432875u, 357132832u},
+      {0u, 0u, 0u, 0u, 0u, 0u, 42u, 537767569u, 410450016u},
+      {0u, 0u, 0u, 0u, 0u, 0u, 0u, 6u, 356826688u},
+      {0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 1u},
+    };
+    uint64_t limb[8];
+    for (int i = 0; i < 8; i++) limb[i] = __builtin_bswap32(*(const ts_u32_unaligned *)(in + 4 * i)); /* big-endian words */
+    for (int j = 0; j < 9; j++) {
+      /* Each product is below 2^32 * 58^5 < 2^62, so four of them fit in 64 bits: two sums of four. */
+      uint64_t a = 0, b = 0;
+      for (int i = 0; i < 4; i++) a += limb[i] * (uint64_t)T[i][j];
+      for (int i = 4; i < 8; i++) b += limb[i] * (uint64_t)T[i][j];
+      r[j] = a % R + b % R;
+      if (j > 0) r[j - 1] += a / R + b / R; /* column 0 of T is 0: r[0] gets only carries */
+    }
+    for (int j = 8; j > 0; j--) {
+      r[j - 1] += r[j] / R;
+      r[j] %= R;
+    }
+  }
+  /* r[0] < 58^5 now, as the value is below 2^256 < 58^45. Five digits per limb from the first nonzero one (the limbs
+     above it give none). */
+  int top = 0;
+  while (top < 8 && r[top] == 0) top++;
+  /* Digits are written from the end of `buf`; 32 bytes need at most 44. */
+  char buf[45];
+  uint64_t pos = sizeof(buf);
+  for (int j = 8; j >= top; j--) {
+    uint64_t v = r[j];
+    for (int k = 0; k < 5; k++) {
+      buf[--pos] = digits[v % 58];
+      v /= 58;
+    }
   }
   /* Leading zero digits of the number are not printed; each leading zero byte is a '1'. */
   while (pos < sizeof(buf) && buf[pos] == '1') pos++;
@@ -2883,7 +2957,7 @@ static const SolPubkey TS_MPL_METADATA_ID = {{11,112,101,177,227,209,124,69,56,1
 static inline uint64_t ts_ata_address(const SolPubkey *owner, const SolPubkey *mint, const SolPubkey *token_program, SolPubkey *out) {
   SolSignerSeed seeds[3] = {{(const uint8_t *)owner, 32}, {(const uint8_t *)token_program, 32}, {(const uint8_t *)mint, 32}};
   uint8_t bump;
-  if (ts_find_pda(seeds, 3, &TS_ATA_PROGRAM_ID, out, &bump) != SUCCESS)
+  if (ts_find_pda_fit(seeds, 3, &TS_ATA_PROGRAM_ID, out, &bump) != SUCCESS)
     TS_FAIL(TS_ERR_SEEDS, "TypeSOL: cannot derive the associated token address");
   return SUCCESS;
 }
@@ -3207,7 +3281,7 @@ static __attribute__((unused)) uint64_t ts_token_transfer_checked_hook(TsParams 
 static inline uint64_t ts_metadata_address(const SolPubkey *mint, SolPubkey *out) {
   SolSignerSeed seeds[3] = {{(const uint8_t *)"metadata", 8}, {(const uint8_t *)&TS_MPL_METADATA_ID, 32}, {(const uint8_t *)mint, 32}};
   uint8_t bump;
-  if (ts_find_pda(seeds, 3, &TS_MPL_METADATA_ID, out, &bump) != SUCCESS)
+  if (ts_find_pda_fit(seeds, 3, &TS_MPL_METADATA_ID, out, &bump) != SUCCESS)
     TS_FAIL(TS_ERR_SEEDS, "TypeSOL: cannot derive the metadata address");
   return SUCCESS;
 }
@@ -3218,7 +3292,7 @@ static inline uint64_t ts_master_edition_address(const SolPubkey *mint, SolPubke
                             {(const uint8_t *)mint, 32},
                             {(const uint8_t *)"edition", 7}};
   uint8_t bump;
-  if (ts_find_pda(seeds, 4, &TS_MPL_METADATA_ID, out, &bump) != SUCCESS)
+  if (ts_find_pda_fit(seeds, 4, &TS_MPL_METADATA_ID, out, &bump) != SUCCESS)
     TS_FAIL(TS_ERR_SEEDS, "TypeSOL: cannot derive the master edition address");
   return SUCCESS;
 }
@@ -3378,7 +3452,7 @@ static inline uint64_t ts_update_extra_metas(TsParams *params, TsAccount *payer,
   SolSignerSeed seeds[2] = {{(const uint8_t *)"extra-account-metas", 19}, {(const uint8_t *)mint, 32}};
   SolPubkey pda;
   uint8_t bump;
-  if (ts_find_pda(seeds, 2, params->program_id, &pda, &bump) != SUCCESS || !ts_key_eq(&pda, &acct->key))
+  if (ts_find_pda_fit(seeds, 2, params->program_id, &pda, &bump) != SUCCESS || !ts_key_eq(&pda, &acct->key))
     TS_FAIL(TS_ERR_SEEDS, "TypeSOL: not the mint's extra-account-metas PDA");
   if (!ts_key_eq(&acct->owner, params->program_id)) TS_FAIL(TS_ERR_WRONG_OWNER, "TypeSOL: the extra-account-metas account is not this program's");
   if (acct->data_len < 16 || ts_ld64(acct->data) != ts_ld64(TS_TRANSFER_HOOK_EXECUTE_DISC))

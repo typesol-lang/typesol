@@ -57,7 +57,8 @@ bytes. See [seeds](language-pdas.md#seeds).
 ## Bump
 
 The one byte added to a PDA's seeds so that the derived address has no private key. The canonical bump is the
-highest that works; it is found by trying 255, 254, … and is usually stored in the account. See [PDAs](language-pdas.md).
+highest that works; it is found by trying 255, 254, … down to 1, as Solana's `find_program_address` does (bump 0 is
+never tried), and is usually stored in the account. See [PDAs](language-pdas.md).
 
 ## Signer
 
